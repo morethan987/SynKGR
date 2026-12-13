@@ -33,10 +33,12 @@ def parse_args():
     parser.add_argument("--out_path", type=str, default=None,
                         help="结果输出目录 (默认取 checkpoint 所在目录的上级)")
 
+    parser.add_argument("--model", type=str, default=None, choices=["RotatE", "TransE", "ComplEx"],
+                        help="KGE model architecture")
     parser.add_argument("--dimension", type=int, default=None,
                         help="嵌入维度")
     parser.add_argument("--margin", type=float, default=None,
-                        help="RotatE margin γ")
+                        help="RotatE/TransE margin γ")
     parser.add_argument("--epsilon", type=float, default=2.0,
                         help="RotatE epsilon")
 
@@ -59,6 +61,8 @@ def parse_args():
 
         if args.in_path is None:
             args.in_path = cfg.get("in_path")
+        if args.model is None:
+            args.model = cfg.get("model", "RotatE")
         if args.dimension is None:
             args.dimension = cfg.get("dimension", 512)
         if args.margin is None:
@@ -71,13 +75,18 @@ def parse_args():
         args.ent_tot = cfg.get("ent_tot")
         args.rel_tot = cfg.get("rel_tot")
 
-        # 自动推断 checkpoint 路径
         if args.checkpoint is None:
             ts = args.time_stamp
             ckpt_dir = os.path.join(args.out_path, f"checkpoint_{ts}" if ts else "checkpoint")
-            args.checkpoint = os.path.join(ckpt_dir, "rotate.ckpt")
+            args.checkpoint = os.path.join(ckpt_dir, f"{args.model.lower()}.ckpt")
     else:
         args.time_stamp = ""
+        args.ent_tot = None
+        args.rel_tot = None
+
+    args.model = args.model or "RotatE"
+    args.dimension = 512 if args.dimension is None else args.dimension
+    args.margin = 6.0 if args.margin is None else args.margin
 
     # 参数校验
     if args.in_path is None:
@@ -133,29 +142,22 @@ def main():
     print(f"  实体总数: {ent_tot}")
     print(f"  关系总数: {rel_tot}")
 
-    rotate = RotatE(
-        ent_tot=ent_tot,
-        rel_tot=rel_tot,
-        dim=args.dimension,
-        margin=args.margin,
-        epsilon=args.epsilon,
-    )
+    if args.model == "RotatE":
+        kge_model = RotatE(ent_tot=ent_tot, rel_tot=rel_tot, dim=args.dimension, margin=args.margin, epsilon=args.epsilon)
+    elif args.model == "TransE":
+        kge_model = TransE(ent_tot=ent_tot, rel_tot=rel_tot, dim=args.dimension, margin=args.margin, epsilon=args.epsilon)
+    else:
+        kge_model = ComplEx(ent_tot=ent_tot, rel_tot=rel_tot, dim=args.dimension)
 
-    # 加载 checkpoint
     print("\n[2/3] 加载 checkpoint...")
-    rotate.load_checkpoint(args.checkpoint)
+    kge_model.load_checkpoint(args.checkpoint)
     print(f"  已加载: {args.checkpoint}")
 
-    # 运行测试
     print("\n[3/3] 运行 Link Prediction 测试...")
     start_time = time.time()
 
     test_dataloader = TestDataLoader(args.in_path, "link", type_constrain=args.type_constrain)
-    tester = Tester(
-        model=rotate,
-        data_loader=test_dataloader,
-        use_gpu=args.use_gpu,
-    )
+    tester = Tester(model=kge_model, data_loader=test_dataloader, use_gpu=args.use_gpu)
     mrr, mr, hit10, hit3, hit1 = tester.run_link_prediction(type_constrain=args.type_constrain)
 
     elapsed = time.time() - start_time
@@ -199,7 +201,7 @@ if __name__ == "__main__":
     sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
     from openke.config import Tester
-    from openke.module.model import RotatE
+    from openke.module.model import ComplEx, RotatE, TransE
     from openke.data import TestDataLoader
 
     main()

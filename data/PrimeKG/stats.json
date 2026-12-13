@@ -1,0 +1,8 @@
+{
+  "dataset": "PrimeKG (KG-FIT NeurIPS 2024 official split)",
+  "num_entities": 10344,
+  "num_relations": 11,
+  "num_train": 100000,
+  "num_valid": 3000,
+  "num_test": 3000
+}

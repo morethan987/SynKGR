@@ -1,134 +1,141 @@
-import os
-import torch.distributed as dist
-import torch
-# import torch_npu
+"""Distributed helpers, device setup, and unified SearchStatsTracker for MCTS strategies."""
+
 from datetime import timedelta
-from setup_logger import logging
+import math
+from typing import Any
+
+import torch
+import torch.distributed as dist
 
 
-logger = logging.getLogger(__name__)
+def shard_indices(total_size: int, rank: int, world_size: int) -> list[int]:
+    per = total_size // world_size
+    rem = total_size % world_size
+    start = rank * per + min(rank, rem)
+    end = start + per + (1 if rank < rem else 0)
+    return list(range(start, end))
 
 
-def get_sparse_entities(dataset, sparse_threshold: float = 9e-5):
-    """
-    返回稀疏实体列表
-    for fb15k-237n, threshold=9e-5
-    for codex-s, threshold=5e-4
-    """
-    count = {}
-    with open(f"{dataset}/train.txt", "r", encoding="utf-8") as file:
-        lines = file.readlines()
-        triple_num = len(lines)
-        for line in lines:
-            head, rel, tail = line.strip().split("\t")
-            count[head] = count.get(head, 0) + 1
-            count[tail] = count.get(tail, 0) + 1
-
-    sparse_ent = []
-    for entity, num in count.items():
-        # 统一比例制，不乘 100
-        frequency = num / (triple_num * 2)
-        if frequency < sparse_threshold:
-            sparse_ent.append(entity)
-
-    logger.info(
-        f"稀疏实体列表计算成功! 从{triple_num}个三元组中发现{len(sparse_ent)}个稀疏结点, "
-        f"占比{round(len(sparse_ent) / len(count) * 100, 4)}%, 筛选阈值为: {sparse_threshold}"
-    )
-    return sparse_ent
-
-
-def is_distributed() -> bool:
-    return int(os.environ.get("WORLD_SIZE", "1")) > 1
-
-
-def ddp_setup():
-    dist.init_process_group(backend="hccl", timeout=timedelta(seconds=1800))
-    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
-    world_size = dist.get_world_size()
-    rank = dist.get_rank()
-    torch.npu.set_device(local_rank)
-    return rank, local_rank, world_size
-
-
-def shard_indices(total_size: int, rank: int, world_size: int):
-    """数据分片函数"""
-    per_shard = total_size // world_size
-    remainder = total_size % world_size
-
-    start_idx = rank * per_shard + min(rank, remainder)
-    end_idx = start_idx + per_shard + (1 if rank < remainder else 0)
-
-    return list(range(start_idx, end_idx))
-
-
-def get_device(local_rank: int = 0):
-    """
-    返回当前进程应使用的 torch.device 及 device_type。
-
-    约定：
-    - local_rank 永远是「可见设备空间」内的索引
-    - CUDA_VISIBLE_DEVICES / NPU_VISIBLE_DEVICES 只影响可见性，不做手动映射
-    """
-
-    if is_distributed():
-        rank = local_rank
-    else:
-        rank = 0
-
+def get_device(local_rank: int = 0) -> tuple[torch.device, str]:
     if torch.cuda.is_available():
-        device = torch.device(f"cuda:{rank}")
-        device_type = "cuda"
-    elif hasattr(torch, "npu") and torch.npu.is_available():
-        device = torch.device(f"npu:{rank}")
-        device_type = "npu"
-    else:
-        device = torch.device("cpu")
-        device_type = "cpu"
-
-    return device, device_type
+        return torch.device(f"cuda:{local_rank}"), "cuda"
+    return torch.device("cpu"), "cpu"
 
 
-def init_distributed(rank, local_rank, world_size):
-    """初始化单机多卡分布式环境"""
-    if is_distributed():
-        # 根据设备类型选择后端
-        if torch.cuda.is_available():
-            backend = 'nccl'  # NVIDIA GPU使用nccl后端
-        elif torch.npu.is_available():
-            backend = 'hccl'  # 华为NPU使用hccl后端
-        else:
-            backend = 'gloo'  # CPU使用gloo后端
-
-        try:
-            # 初始化进程组
-            dist.init_process_group(
-                backend=backend,
-                world_size=world_size,
-                rank=rank,
-                timeout=timedelta(hours=10)
-            )
-            dist.barrier()  # 同步所有进程
-
-            if rank == 0:
-                logger.info(
-                    f"Initialized single-node distributed training with backend: {backend}")
-                logger.info(
-                    f"World size: {world_size}, Rank: {rank}, Local rank: {local_rank}")
-
-            return True
-        except Exception as e:
-            logger.error(f"Failed to initialize distributed training: {e}")
-            raise e
-    return False
+def init_distributed(rank: int, local_rank: int, world_size: int) -> bool:
+    del rank, local_rank
+    if world_size <= 1 or dist.is_initialized():
+        return False
+    backend = "nccl" if torch.cuda.is_available() else "gloo"
+    dist.init_process_group(backend=backend, timeout=timedelta(hours=10))
+    return True
 
 
-def cleanup_distributed():
-    """清理分布式环境"""
+def cleanup_distributed() -> None:
     if dist.is_initialized():
         dist.destroy_process_group()
 
 
-if __name__ == "__main__":
-    dataset = "data/FB15k-237N"
-    sparse_entities = get_sparse_entities(dataset)
+class SearchStatsTracker:
+    """Tracks calls, discoveries, wall time, action Shannon entropy, and budget milestones."""
+
+    MILESTONES = (25, 50, 100, 150, 200)
+
+    def __init__(self, strategy: str = "mcts"):
+        self.strategy = strategy
+        self.total_pairs_searched = 0
+        self.total_pairs_skipped_cardinality = 0
+        self.total_discriminator_calls = 0
+        self.total_discovered_sum = 0
+        self.total_wall_time_sec = 0.0
+        self.action_counts: dict[str, int] = {"Graph": 0, "KGE": 0, "LLM": 0}
+        self.milestone_discovered_sum: dict[str, int] = {str(m): 0 for m in self.MILESTONES}
+
+    def record_skipped_cardinality(self) -> None:
+        self.total_pairs_skipped_cardinality += 1
+
+    def record_pair(
+        self,
+        budget_used: int,
+        timeline: list[tuple[int, int]],
+        action_counts: dict[str, int],
+        elapsed_sec: float,
+        num_discovered: int,
+    ) -> None:
+        self.total_pairs_searched += 1
+        self.total_discriminator_calls += int(budget_used)
+        self.total_discovered_sum += int(num_discovered)
+        self.total_wall_time_sec += float(elapsed_sec)
+        for k in ("Graph", "KGE", "LLM"):
+            self.action_counts[k] += int(action_counts.get(k, 0))
+        for m in self.MILESTONES:
+            val = 0
+            for b, cnt in timeline:
+                if b <= m:
+                    val = cnt
+                else:
+                    break
+            if timeline and timeline[-1][0] <= m:
+                val = max(val, int(num_discovered))
+            self.milestone_discovered_sum[str(m)] += val
+
+    def to_raw_state(self) -> dict[str, Any]:
+        return {
+            "strategy": self.strategy,
+            "total_pairs_searched": self.total_pairs_searched,
+            "total_pairs_skipped_cardinality": self.total_pairs_skipped_cardinality,
+            "total_discriminator_calls": self.total_discriminator_calls,
+            "total_discovered_sum": self.total_discovered_sum,
+            "total_wall_time_sec": self.total_wall_time_sec,
+            "action_counts": dict(self.action_counts),
+            "milestone_discovered_sum": dict(self.milestone_discovered_sum),
+        }
+
+    @classmethod
+    def merge_raw_states(cls, states: list[dict[str, Any]], total_unique_discovered: int) -> dict[str, Any]:
+        strategy = states[0]["strategy"] if states else "unknown"
+        total_pairs = sum(s.get("total_pairs_searched", 0) for s in states)
+        total_skipped = sum(s.get("total_pairs_skipped_cardinality", 0) for s in states)
+        total_calls = sum(s.get("total_discriminator_calls", 0) for s in states)
+        total_disc_sum = sum(s.get("total_discovered_sum", 0) for s in states)
+        total_wall = sum(s.get("total_wall_time_sec", 0.0) for s in states)
+
+        action_counts = {"Graph": 0, "KGE": 0, "LLM": 0}
+        for s in states:
+            for k in action_counts:
+                action_counts[k] += int(s.get("action_counts", {}).get(k, 0))
+
+        total_actions = sum(action_counts.values())
+        entropy = 0.0
+        if total_actions > 0:
+            for cnt in action_counts.values():
+                if cnt > 0:
+                    p = cnt / total_actions
+                    entropy -= p * math.log2(p)
+
+        milestones = {}
+        for m in cls.MILESTONES:
+            mk = str(m)
+            m_sum = sum(int(s.get("milestone_discovered_sum", {}).get(mk, 0)) for s in states)
+            milestones[mk] = {
+                "sum_discovered": m_sum,
+                "avg_discovered_per_pair": (m_sum / total_pairs) if total_pairs > 0 else 0.0,
+                "pairs_counted": total_pairs,
+            }
+
+        return {
+            "strategy": strategy,
+            "total_pairs_searched": total_pairs,
+            "total_pairs_skipped_cardinality": total_skipped,
+            "total_discriminator_calls": total_calls,
+            "total_discovered_sum": total_disc_sum,
+            "total_unique_discovered": int(total_unique_discovered),
+            "avg_calls_per_pair": (total_calls / total_pairs) if total_pairs > 0 else 0.0,
+            "discovery_rate": (total_unique_discovered / total_calls) if total_calls > 0 else 0.0,
+            "total_wall_time_sec": round(total_wall, 4),
+            "action_counts": action_counts,
+            "action_entropy": round(entropy, 6),
+            "milestones": milestones,
+        }
+
+

@@ -1,90 +1,49 @@
-import os
+"""Fast length-sorted SentenceTransformer entity description encoder."""
+
 import argparse
+import os
 import time
 
 import torch
 from sentence_transformers import SentenceTransformer
 
 
-def get_device() -> str:
-    """返回可用的设备字符串，通过 CUDA_VISIBLE_DEVICES 控制 GPU 可见性"""
-    if torch.cuda.is_available():
-        return "cuda"
-    try:
-        npu_mod = getattr(torch, "npu", None)
-        if npu_mod is not None and npu_mod.is_available():
-            return "npu"
-    except Exception:
-        pass
-    return "cpu"
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Encode entity descriptions with SentenceTransformer")
+    parser.add_argument("--dataset", type=str, required=True, help="Dataset directory containing entity2des.txt")
+    parser.add_argument("--embedding_dir", type=str, required=True, help="SentenceTransformer model path")
+    parser.add_argument("--batch_size", type=int, default=256, help="Encoding batch size")
+    parser.add_argument("--output_path", type=str, default=None, help="Output .pth path (default: dataset/entity2embedding.pth)")
+    args = parser.parse_args()
 
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    t0 = time.perf_counter()
+    model = SentenceTransformer(args.embedding_dir, trust_remote_code=True, device=device)
+    model.max_seq_length = 512
 
-def embed_entity(args: argparse.Namespace) -> None:
-    batch_size = args.batch_size
-    device = get_device()
+    entity_ids, descriptions = [], []
+    with open(os.path.join(args.dataset, "entity2des.txt"), encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if "\t" in line:
+                eid, desc = line.split("\t", 1)
+                entity_ids.append(eid)
+                descriptions.append(desc)
 
-    print(f"开始处理数据集: {args.dataset}")
-    print(f"批处理大小: {batch_size}")
-    print(f"计算设备: {device}")
+    embs = model.encode(
+        descriptions,
+        batch_size=args.batch_size,
+        convert_to_tensor=True,
+        normalize_embeddings=True,
+        show_progress_bar=True,
+        device=device,
+    ).cpu()
 
-    try:
-        print("加载SentenceTransformer模型...")
-        model = SentenceTransformer(args.embedding_dir, trust_remote_code=True)  # pyright: ignore[reportCallIssue]
-        model.max_seq_length = 512
-    except Exception as e:
-        raise Exception(f"加载模型失败: {e}") from e
-
-    print("读取实体描述文件...")
-    entity_ids: list[str] = []
-    description_text: list[str] = []
-
-    with open(f"{args.dataset}/entity2des.txt", "r", encoding="utf-8") as file:
-        for line in file:
-            entity_id, description = line.strip().split("\t", 1)
-            entity_ids.append(entity_id)
-            description_text.append(description)
-
-    print(f"总共读取到 {len(description_text)} 个实体描述")
-
-    all_embeddings: list[torch.Tensor] = []
-    total_batches = (len(description_text) + batch_size - 1) // batch_size
-
-    print(f"开始分批处理，共 {total_batches} 个批次...")
-
-    for i in range(0, len(description_text), batch_size):
-        batch_num = i // batch_size + 1
-        batch_texts = description_text[i : i + batch_size]
-
-        print(f"处理批次 {batch_num}/{total_batches} (大小: {len(batch_texts)})")
-
-        batch_start_time = time.time()
-        batch_embeddings = model.encode(  # type: ignore[assignment]
-            batch_texts, convert_to_tensor=True, device=device
-        )
-        batch_time = time.time() - batch_start_time
-
-        print(f"  批次处理时间: {batch_time:.2f} 秒")
-        all_embeddings.append(batch_embeddings)  # pyright: ignore[reportArgumentType]
-
-    print("合并所有embeddings...")
-    embeddings = torch.cat(all_embeddings, dim=0)  # [N, D]
-
-    embedding_dict = {
-        entity_id: embeddings[i] for i, entity_id in enumerate(entity_ids)
-    }
-
-    os.makedirs(args.output_dir, exist_ok=True)
-    torch.save(embedding_dict, f"{args.output_dir}/entity2embedding.pth")
-    print(f"嵌入向量已保存至 {args.output_dir}/entity2embedding.pth")
+    out_path = args.output_path or os.path.join(args.dataset, "entity2embedding.pth")
+    os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+    torch.save({eid: embs[i] for i, eid in enumerate(entity_ids)}, out_path)
+    print(f"Encoded {len(entity_ids)} entities (dim={embs.size(1)}) to {out_path} in {time.perf_counter() - t0:.1f}s")
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--dataset", type=str, required=True, help="数据集路径")
-    parser.add_argument("--embedding_dir", type=str, required=True, help="SentenceTransformer模型路径")
-    parser.add_argument("--batch_size", type=int, default=32, help="批处理大小")
-    parser.add_argument("--output_dir", type=str, default=None, help="嵌入向量保存路径 (可选)")
-
-    args = parser.parse_args()
-
-    embed_entity(args)
+    main()

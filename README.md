@@ -1,744 +1,158 @@
 # SynKGR: Synergizing Large Language Models and Monte Carlo Tree Search for Knowledge Graph Reasoning
 
-SynKGR 是一个基于 **蒙特卡洛树搜索（MCTS）+ 大语言模型判别器** 的知识图谱增强与推理框架。其核心思路是：
+SynKGR 是一个面向长尾稀疏知识图谱补全的**离线增强与零 LLM 在线推理**框架，包含三个顺序阶段：
 
-1. 识别知识图谱中的**稀疏实体**（连接数极少的实体）
-2. 利用 **MCTS** 在候选实体空间中搜索，结合 **KGE 模型评分**、**图结构特征**和 **LLM 语义判别**三种策略逐步过滤候选
-3. 使用微调后的 LLM（Alpaca-7B + KoPA 前缀 + LoRA）作为**三元组判别器**，筛选出高置信度的辅助三元组
-4. 将辅助三元组加入原始知识图谱，通过 **CompGCN + ConvE** 模型（带自适应消息聚合和动态损失约束）训练最终的知识图谱嵌入
-5. 在链接预测任务上评估 MRR、Hits@1/3/10 等指标
+1. **阶段一（结构感知三元组判别器）**：离线编码实体文本描述并训练 RotatE 结构嵌入，通过复空间结构前缀适配（KoPA）与 LoRA 微调统一接口的二元三元组判别器（支持 RotatE / KG-BERT / Qwen2.5-1.5B / Alpaca-7B 等多尺度后端）。
+2. **阶段二（基于关系基数门控的多视角 MCTS 离线搜索）**：严格基于训练集统计识别稀疏实体，在软定义域/值域类型约束与双向关系基数门控下，通过带访问衰减上下文模拟策略的 MCTS 动态组合 KGE 评分、图拓扑邻域与语义相似度三类过滤器，在固定判别预算内发掘高置信辅助边。
+3. **阶段三（语义残差图编码与自适应损失截断）**：在增强图上采用单端离线文本初始化与门控残差连接的自适应 `CompGCN-ComplEx` 骨干，利用真值—辅助解耦软置信交叉熵与基于干净样本统计量的自适应损失截断抑制残余噪声；测试阶段导出静态嵌入矩阵，实现零语言模型在线推理。
 
 ---
 
-## 目录
+## 目录结构
 
-- [项目结构](#项目结构)
-- [环境要求](#环境要求)
-- [环境配置](#环境配置)
-- [数据集说明](#数据集说明)
-- [外部模型与数据获取](#外部模型与数据获取)
-- [完整运行流程](#完整运行流程)
-  - [Step 0: 编译 OpenKE C++ 扩展](#step-0-编译-openke-c-扩展)
-  - [Step 1: 训练 KGE 基础模型 (RotatE)](#step-1-训练-kge-基础模型-rotate)
-  - [Step 2: 生成实体嵌入向量 (entity2embedding)](#step-2-生成实体嵌入向量-entity2embedding)
-  - [Step 3: 微调 LLM 判别器](#step-3-微调-llm-判别器)
-  - [Step 4: MCTS 预处理](#step-4-mcts-预处理)
-  - [Step 5: 运行 MCTS 搜索](#step-5-运行-mcts-搜索)
-  - [Step 6: 准备辅助三元组](#step-6-准备辅助三元组)
-  - [Step 7: 训练最终 KGE 模型 (CompGCN + ConvE)](#step-7-训练最终-kge-模型-compgcn--conve)
-- [测试与评估](#测试与评估)
-- [辅助工具](#辅助工具)
-- [消融实验](#消融实验)
-- [常见问题](#常见问题)
-
----
-
-## 项目结构
-
-```
+```text
 SynKGR/
-├── data/                          # 数据集目录
-│   ├── FB15k-237N/                # FB15k-237N 数据集（已内置）
-│   │   ├── train.txt              # 训练集三元组（87,282 条）
-│   │   ├── valid.txt              # 验证集（7,041 条）
-│   │   ├── test.txt               # 测试集（8,226 条）
-│   │   ├── entity2id.txt          # 实体→ID 映射（14,541 个实体）
-│   │   ├── relation2id.txt        # 关系→ID 映射（237 个关系）
-│   │   ├── entity2name.txt        # 实体→名称映射
-│   │   ├── entity2des.txt         # 实体→描述文本
-│   │   ├── 1-1.txt / 1-n.txt / n-1.txt / n-n.txt  # 按关系类型分类的测试三元组
-│   │   └── type_constrain.txt     # 类型约束
-│   ├── CoDEx-S/                   # CoDEx-S 数据集（已内置）
-│   │   ├── train.txt              # 训练集三元组（32,888 条）
-│   │   ├── valid.txt              # 验证集（1,827 条）
-│   │   ├── test.txt               # 测试集（1,828 条）
-│   │   ├── entity2id.txt          # 实体→ID 映射（2,034 个实体）
-│   │   ├── relation2id.txt        # 关系→ID 映射（42 个关系）
-│   │   ├── entity2name.txt        # 实体→名称映射
-│   │   └── entity2des.txt         # 实体→描述文本
-│   ├── run_embedding.py           # 实体嵌入向量生成脚本
-│   └── data_preview.py            # 数据预览与分析工具
-│
-├── openke/                        # OpenKE 知识图谱嵌入框架
-│   ├── base/                      # C++ 底层实现（需编译）
-│   ├── module/
-│   │   ├── model/                 # KGE 模型（RotatE, TransE, ComplEx 等）
-│   │   ├── loss/                  # 损失函数
-│   │   └── strategy/              # 训练策略（负采样等）
-│   ├── data/                      # 数据加载器
-│   ├── config/                    # 训练器与测试器
-│   └── make.sh                    # C++ 编译脚本
-│
-├── LLM_Discriminator/             # LLM 判别器模块
-│   ├── finetune.py                # LLM + KoPA + LoRA 微调脚本
-│   ├── kopa.py                    # KoPA（Knowledge Prefix Adapter）实现
-│   ├── discriminator.py           # 三元组判别器（用于 MCTS 节点评估）
-│   ├── process_kge.py             # 加载预训练 KGE 嵌入
-│   ├── test_finetuned_llm.py      # 测试微调后 LLM 的准确率
-│   ├── test_with_discriminator.py # 使用判别器进行批量测试
-│   ├── inference.py               # 推理脚本
-│   └── data/                      # 微调数据目录（需下载）
-│
-├── MCTS/                          # 蒙特卡洛树搜索模块
-│   ├── run_mcts.py                # MCTS 主入口（分布式运行）
-│   ├── preprocess.py              # MCTS 预处理（提取稀疏实体及关系）
-│   ├── mcts_tree.py               # MCTS 树搜索算法实现
-│   ├── node.py                    # 搜索节点定义（根节点/KGE节点/图节点/LLM节点）
-│   ├── kg_enhancer.py             # 知识图谱增强器（协调 MCTS 搜索流程）
-│   ├── kg_data_loader.py          # 知识图谱数据加载器
-│   ├── model_calls.py             # OpenKE 模型调用客户端 & LocalLLM 调用
-│   ├── rollout_policy.py          # Rollout 策略（UCB1/LinUCB/MomentumReward）
-│   ├── prompts.py                 # LLM Prompt 模板
-│   ├── logits_processor.py        # 二值输出处理器
-│   ├── utils.py                   # 工具函数（设备检测、分布式、稀疏实体检测）
-│   └── setup_logger.py            # 日志配置
-│
-├── loss_restraint_KGE_model/      # 最终 KGE 模型（带损失约束的 CompGCN）
-│   ├── run.py                     # 主训练/测试入口
-│   ├── models.py                  # CompGCN_TransE / CompGCN_DistMult / CompGCN_ConvE
-│   ├── compgcn_conv.py            # CompGCN 图卷积层
-│   ├── compgcn_conv_adapt.py      # 带自适应聚合的 CompGCN 卷积层
-│   ├── data_loader.py             # 数据加载器
-│   ├── helper.py                  # 辅助函数
-│   └── message_passing.py         # 消息传递模块
-│
-├── scripts/                       # 运行脚本
-│   ├── run_embedding.sh           # Step 2: 生成 entity2embedding
-│   ├── train_kge.sh               # Step 1: 训练 RotatE 基础模型
-│   ├── run_finetune_fb15k237n.sh  # Step 3: 微调 LLM（FB15k-237N）
-│   ├── run_finetune_codex.sh      # Step 3: 微调 LLM（CoDEx-S）
-│   ├── preprocess_mcts.sh         # Step 4: MCTS 预处理
-│   ├── run_mcts.sh                # Step 5: 运行 MCTS 搜索
-│   ├── train_loss_restrain_kge.sh # Step 7: 训练最终 KGE 模型
-│   ├── test_finetuned_llm.sh      # 测试微调后 LLM
-│   ├── test_relation_type.sh      # 按关系类型评估
-│   ├── test_entity_degree.sh      # 按实体度数评估
-│   └── test_case_study.sh         # 案例分析
-│
-├── pyproject.toml                 # Python 项目配置（uv 包管理）
-├── requirements.txt               # Python 依赖
-└── README.md                      # 本文件
+├── data/                              # 数据集与文本编码工具
+│   ├── CoDEx-S/                       # CoDEx-S 基准（2,034 实体，42 关系）
+│   ├── FB15k-237N/                    # FB15k-237N 基准（14,541 实体，237 关系）
+│   ├── PrimeKG/                       # PrimeKG 生物医学基准（KG-FIT 官方划分，10,344 实体，11 关系）
+│   ├── prepare_primekg.py             # PrimeKG 数据格式转换脚本
+│   └── run_embedding.py               # 离线实体文本描述向量编码脚本
+├── openke/                            # OpenKE 基础框架（阶段一 RotatE 预训练）
+├── kg-bert/                           # KG-BERT 判别器对照实验脚本
+├── LLM_Discriminator/                 # 阶段一：结构前缀 + LoRA 判别器
+│   ├── train_kge.py / test_kge.py     # Stage-1 RotatE 训练与评测
+│   ├── build_llm_data.py              # 严格基于训练集的判别器微调数据构造
+│   ├── kopa.py / process_kge.py       # KoPA 结构前缀适配器与嵌入加载
+│   ├── finetune.py                    # DDP + LoRA 判别器微调
+│   ├── discriminator.py               # 批量三元组判别器推理接口
+│   └── test_with_discriminator.py     # 判别器二分类评测（Acc / AUC / F1）
+├── MCTS/                              # 阶段二：多视角级联过滤 MCTS 与后筛选
+│   ├── preprocess.py                  # 稀疏实体与双向基数门控查询预处理
+│   ├── train_stats.py                 # 训练集统计（软定义域/值域、基数映射）
+│   ├── filters.py / node.py           # KGE / 图邻域 / 语义三类过滤器与树节点
+│   ├── rollout_policy.py              # 访问衰减上下文模拟策略
+│   ├── mcts_tree.py / runner.py       # MCTS 搜索主循环与多卡分布式运行器
+│   ├── base_discriminator.py          # 判别器统一抽象接口
+│   ├── discriminator_factory.py       # 多尺度判别器构造工厂
+│   ├── filter_auxiliary_triples.py    # 辅助三元组置信度与类型/基数后筛选
+│   ├── filter_report.py               # 过滤链后验密度与基数诊断统计
+│   └── checkpoint.py / kg_data_loader.py / model_calls.py / prompts.py / utils.py / setup_logger.py
+├── loss_restraint_KGE_model/          # 阶段三：门控残差自适应 CompGCN-ComplEx
+│   ├── run.py / cli.py                # 训练、评估与检查点恢复入口
+│   ├── dataset.py                     # 图结构、辅助边与离线语义加载
+│   ├── compgcn_conv.py / model.py     # 关系感知自适应图卷积与 ComplEx 解码器
+│   ├── losses.py                      # 解耦软置信交叉熵 + 自适应截断 + N3 正则
+│   ├── trainer.py / evaluator.py      # AMP 训练循环、动态日志与 Filtered Ranking 评测
+│   └── viz/                           # 截断动态可视化脚本
+├── scripts/                           # 四阶段一键复现脚本
+│   ├── 01_prepare_stage1.sh           # 实体文本编码 + Stage-1 RotatE 预训练
+│   ├── 02_finetune_discriminator.sh   # 构造微调集 + LoRA 微调 + 评测
+│   ├── 03_run_mcts_and_filter.sh      # 稀疏预处理 + 多卡 MCTS + 后筛选
+│   └── 04_train_eval_stage3.sh        # Stage-3 训练与测试评估
+├── pyproject.toml                     # Python 依赖定义（uv）
+└── uv.lock
 ```
-
----
-
-## 环境要求
-
-### 软件要求
-
-- **操作系统**: Linux（推荐 Ubuntu 20.04+）
-- **Python**: 3.10（严格版本，由 `.python-version` 指定）
-- **CUDA**: 12.4
-- **C++ 编译器**: g++（用于编译 OpenKE 的 C++ 扩展）
-- **包管理器**: [uv](https://docs.astral.sh/uv/)（推荐）或 pip
 
 ---
 
 ## 环境配置
 
-### 使用 uv（推荐）
-
-本项目使用 `uv` 作为包管理器，已配置好 `pyproject.toml` 和 `uv.lock`。
+- **系统与硬件**：Linux，Python `3.10`（见 `.python-version`），CUDA `12.4`，`g++`（用于编译 OpenKE C++ 扩展）。
+- **依赖安装**（推荐使用 [uv](https://docs.astral.sh/uv/)）：
 
 ```bash
-# 1. 安装 uv（如果尚未安装）
-curl -LsSf https://astral.sh/uv/install.sh | sh
-
-# 2. 克隆仓库
 git clone https://github.com/morethan987/SynKGR.git
 cd SynKGR
-
-# 3. uv 会根据 .python-version (3.10) 自动创建虚拟环境并安装依赖
 uv sync
 ```
 
-> 其他等价环境配置方式亦可，但未经验证
-
----
-
-## 数据集说明
-
-本项目使用两个标准知识图谱数据集，均已内置在 `data/` 目录中：
-
-### FB15k-237N
-
-FB15k-237N 是 FB15k-237 的一个增强困难版本
-
-| 统计项 | 数量 |
-|--------|------|
-| 实体数 | 14,541 |
-| 关系数 | 237 |
-| 训练三元组 | 87,282 |
-| 验证三元组 | 7,041 |
-| 测试三元组 | 8,226 |
-
-**文件说明**：
-
-| 文件 | 格式 | 说明 |
-|------|------|------|
-| `train.txt` | `head\trelation\tail` | 训练集 |
-| `valid.txt` | `head\trelation\tail` | 验证集 |
-| `test.txt` | `head\trelation\tail` | 测试集 |
-| `entity2id.txt` | `entity\tid` | 实体到整数 ID 的映射 |
-| `relation2id.txt` | `relation\tid` | 关系到整数 ID 的映射 |
-| `entity2name.txt` | `entity\tname` | 实体到可读名称的映射 |
-| `entity2des.txt` | `entity\tdescription` | 实体到自然语言描述的映射 |
-| `1-1.txt` ~ `n-n.txt` | `head\trelation\tail` | 按关系映射类型分类的测试集子集 |
-| `type_constrain.txt` | 自定义格式 | 关系的类型约束 |
-
-参考文献：
-```bib
-@inproceedings{lv2022pre,
-  title={Do pre-trained models benefit knowledge graph completion? a reliable evaluation and a reasonable approach},
-  author={Lv, Xin and Lin, Yankai and Cao, Yixin and Hou, Lei and Li, Juanzi and Liu, Zhiyuan and Li, Peng and Zhou, Jie},
-  year={2022},
-  organization={Association for Computational Linguistics}
-}
-```
-
-### CoDEx-S
-
-CoDEx-S 是一个小规模知识图谱数据集，适合快速验证。
-
-| 统计项 | 数量 |
-|--------|------|
-| 实体数 | 2,034 |
-| 关系数 | 42 |
-| 训练三元组 | 32,888 |
-| 验证三元组 | 1,827 |
-| 测试三元组 | 1,828 |
-
----
-
-## 外部模型与数据获取
-
-在运行完整流程之前，需要额外获取以下外部资源：
-
-### 1. Alpaca-7B 基座模型
-
-微调 LLM 判别器需要 **Alpaca-7B** 模型。可通过 HuggingFace 获取：
+- **编译 OpenKE C++ 扩展**：
 
 ```bash
-# 方式一：通过 hf 下载
-export HF_ENDPOINT=https://hf-mirror.com
-uvx hf download wxjiao/alpaca-7b \
-    --revision refs/pr/1 \
-    --exclude "*.bin" \
-    --local-dir alpaca-7b
-
-# 方式二：在 Python 中使用 transformers 自动下载
-# 首次运行时模型会自动缓存到 ~/.cache/huggingface/
-```
-
-下载后，将模型放置到本地路径（例如 `/path/to/Alpaca-7B`），后续脚本中的 `MODEL_PATH` 需要指向该路径。
-
-> **注意**：脚本中默认使用的模型路径为 `wxjiao/alpaca-7b`（HuggingFace 自动下载）或本地路径如 `/home/ma-user/work/model/Alpaca-7B`。请根据实际情况修改脚本中的 `MODEL_PATH` 变量。
-
-### 2. LLM 微调数据
-
-微调 LLM 判别器需要额外的大规模 JSON 数据文件，**未包含在仓库中**。请从以下链接下载：
-
-- **下载地址**：[Google Drive - data.zip](https://drive.google.com/file/d/1J1Ioi23jTMaBkBDYzfIy2MAZYMUIjFWW/view)
-
-下载并解压后，将文件放置到 `LLM_Discriminator/data/` 目录下。解压后应包含：
-
-```text
-LLM_Discriminator/data/
-├── CoDeX-S-rotate.pth
-├── CoDeX-S-test.json
-├── CoDeX-S-train.json
-├── CoDeX-S-valid.json
-├── FB15K-237N-rotate.pth
-├── FB15K-237N-test.json
-├── FB15K-237N-train.json
-└── FB15K-237N-valid.json
-```
-
-> **重要**：这些 `.pth` 文件中的 RotatE 模型与 Step 1 训练的模型可能不同。`LLM_Discriminator/data/` 中的模型是用于 KoPA 前缀嵌入初始化的，而 Step 1 训练的模型是用于 MCTS 中的 OpenKE 评分的。如果你的 Step 1 产出与下载文件中的模型参数（维度等）一致，可以复用。
-
-### 3. SentenceTransformer 模型
-
-生成实体嵌入需要 `all-MiniLM-L6-v2` 模型。首次运行 `run_embedding.sh` 时会自动从 HuggingFace 下载（约 80MB）。如果运行环境无法联网，请提前下载：
-
-```bash
-# 在有网络的环境中
-python -c "from sentence_transformers import SentenceTransformer; SentenceTransformer('all-MiniLM-L6-v2')"
-# 模型会缓存到 ~/.cache/huggingface/ 或 ~/.cache/torch/sentence_transformers/
+cd openke && bash make.sh && cd ..
 ```
 
 ---
 
-## 完整运行流程
+## 外部预训练模型准备
 
-以下按顺序说明从零开始到产出最终结果的完整流程。
-
-### 整体流水线概览
-
-```
-Step 0: 编译 OpenKE C++ 扩展
-  ↓
-Step 1: 训练 RotatE 基础模型 ──→ 产出: LLM_Discriminator/data/{DATASET}-rotate.pth
-  ↓
-Step 2: 生成实体嵌入向量 ──→ 产出: data/{DATASET}/entity2embedding.pth
-  ↓
-Step 3: 微调 LLM 判别器 ──→ 产出: LLM_Discriminator/output/alpaca7b_{DATASET}/
-  ↓
-Step 4: MCTS 预处理 ──→ 产出: MCTS/output/{DATASET}/processed_data.pth
-  ↓
-Step 5: 运行 MCTS 搜索 ──→ 产出: MCTS/output/{DATASET}/discovered_triplets.txt
-  ↓
-Step 6: 准备辅助三元组 ──→ 产出: data/{DATASET}/auxiliary_triples.txt
-  ↓
-Step 7: 训练最终 KGE 模型 ──→ 产出: loss_restraint_KGE_model/output/{DATASET}/
-```
-
-> **注意**：以下步骤中，以 `fb15k-237n` 为例。如需使用 `CoDEx-S` 数据集，请修改脚本中的相关变量（`DATA_PATH`、`DATA_SET` 等），各脚本中已用注释标注了 CoDEx-S 的配置。
-
----
-
-### Step 0: 编译 OpenKE C++ 扩展
-
-OpenKE 框架依赖 C++ 扩展进行高效的数据处理，需要先编译：
+运行完整三阶段流水线需预先准备文本编码器与轻量判别器底模（放置于 `models/`，该目录已加入 `.gitignore`）：
 
 ```bash
-cd openke
-bash make.sh
-cd ..
-```
+# 1. 离线实体描述编码器（BGE-large-en-v1.5）
+uvx hf download BAAI/bge-large-en-v1.5 --local-dir models/bge-large-en-v1.5
 
-**产出**：`openke/release/Base.so`（C++ 共享库）
+# 2. 轻量本地判别器底模（Qwen2.5-1.5B-Instruct，用于 FB15k-237N / PrimeKG / CoDEx-S-1.5B）
+uvx hf download Qwen/Qwen2.5-1.5B-Instruct --local-dir models/qwen2.5-1.5b-instruct
 
-**验证**：确认 `openke/release/Base.so` 文件已生成。
-
----
-
-### Step 1: 训练 KGE 基础模型 (RotatE)
-
-此步骤训练一个 RotatE 模型，其用途有二：
-1. 提供 KGE 嵌入用于 KoPA 初始化（Step 3）
-2. 在 MCTS 搜索中作为评分模型（Step 5）
-
-**运行命令**：
-
-```bash
-bash scripts/train_kge.sh
-```
-
-**脚本配置**（`scripts/train_kge.sh`）：
-
-| 参数 | 值 | 说明 |
-|------|----|------|
-| `MODEL_NAME` | RotatE | 模型类型 |
-| `DIMENSION` | 512 | 嵌入维度 |
-| `NEGATIVE_SAMPLES` | 32 | 负采样数量 |
-| `MARGIN` | 6.0 | Margin 损失的间隔参数 |
-| `BATCH_SIZE` | 2048 | 批大小 |
-| `LEARNING_RATE` | 2e-5 | 学习率 |
-| `EPOCHS` | 3000 | 训练轮数 |
-
-**产出**：
-
-```
-LLM_Discriminator/train_kge_output/
-└── {TIMESTAMP}/
-    └── checkpoint.pth          # RotatE 模型检查点
-```
-
-训练完成后，需将模型文件复制/重命名为 `LLM_Discriminator/data/{DATASET}-rotate.pth`。
-
-> **或者**：如果从 Google Drive 下载的 `data.zip` 中已包含 `{DATASET}-rotate.pth`，可跳过此步骤。但需确保模型维度与脚本参数一致（`rel_embeddings.weight` 维度为 512）。
-
-**日志**：`LLM_Discriminator/logs/train_kge_RotatE_{TIMESTAMP}.log`
-
----
-
-### Step 2: 生成实体嵌入向量 (entity2embedding)
-
-使用 SentenceTransformer 模型（`all-MiniLM-L6-v2`）将每个实体的描述文本编码为向量，用于 MCTS 搜索中 LLM 节点的语义过滤。
-
-**运行命令**：
-
-```bash
-bash scripts/run_embedding.sh
-```
-
-**脚本配置**（`scripts/run_embedding.sh`）：
-
-| 参数 | 值 | 说明 |
-|------|----|------|
-| `MODEL_PATH` | `all-MiniLM-L6-v2` | SentenceTransformer 模型名 |
-| `DATA_PATH` | `data/CoDEx-S` | 数据集路径（按需修改） |
-| `--device` | `cuda:2` | 计算设备 |
-| `--batch_size` | 16 | 编码批大小 |
-
-> **注意**：默认配置为 CoDEx-S。若处理 FB15k-237N，需修改脚本中的 `DATA_PATH` 为 `data/FB15k-237N`。
-
-**产出**：
-
-```
-data/{DATASET}/entity2embedding.pth
-```
-
-这是一个 Python 字典文件，格式为 `{entity_id: Tensor}`，其中每个 Tensor 是 384 维的向量（MiniLM-L6-v2 的输出维度）。
-
-**日志**：`data/logs/get_embedding_{TIMESTAMP}.log`
-
----
-
-### Step 3: 微调 LLM 判别器
-
-使用 LoRA + KoPA（Knowledge Prefix Adapter）对 Alpaca-7B 进行微调，使其成为一个知识图谱三元组判别器，能够判断给定三元组是否正确。
-
-**前置条件**：
-- Alpaca-7B 基座模型已下载
-- `LLM_Discriminator/data/` 中已有微调 JSON 数据和 RotatE 模型文件
-
-**运行命令**：
-
-```bash
-# FB15k-237N
-bash scripts/run_finetune_fb15k237n.sh
-
-# CoDEx-S
-bash scripts/run_finetune_codex.sh
-```
-
-**脚本配置**（以 `run_finetune_fb15k237n.sh` 为例）：
-
-| 参数 | 值 | 说明 |
-|------|----|------|
-| `MODEL_PATH` | 本地 Alpaca-7B 路径 | 基座 LLM |
-| `DATA_PATH` | `data/FB15k-237N-test.json` | 微调数据 |
-| `OUTPUT_DIR` | `output/alpaka_7b_fb` | 输出目录 |
-| `KGE_MODEL` | `data/FB15k-237N-rotate.pth` | RotatE 模型（KoPA 初始化） |
-| `num_epochs` | 3 | 训练轮数 |
-| `lora_r` | 64 | LoRA 秩 |
-| `learning_rate` | 3e-4 | 学习率 |
-| `batch_size` | 8 | 等效批大小 |
-| `micro_batch_size` | 8 | 单卡批大小 |
-| `num_prefix` | 1 | KoPA 前缀数量 |
-| `lora_target_modules` | q,k,v,o_proj | LoRA 目标模块 |
-
-此脚本使用 `torchrun` 进行**多卡分布式训练**，默认使用 8 张 GPU。请根据实际 GPU 数量修改 `CUDA_VISIBLE_DEVICES` 和 `WORLD_SIZE`。
-
-**产出**：
-
-```
-LLM_Discriminator/output/alpaka_7b_fb/     # FB15k-237N
-├── adapter_model.bin                       # LoRA 权重
-├── adapter_config.json                     # LoRA 配置
-├── embeddings.pth                          # KoPA 嵌入（关键文件，Step 5 需要）
-└── ...
-
-LLM_Discriminator/output/alpaca7b_CoDeX-S/  # CoDEx-S
-├── adapter_model.bin
-├── adapter_config.json
-├── embeddings.pth
-└── ...
-```
-
-> `embeddings.pth` 包含训练后的 `PretrainKGEmbedding` 模块（含 adapter 线性层和冻结的 KGE 嵌入），是 MCTS 中判别器的核心组件。
-
-**日志**：`logs/finetune_{TIMESTAMP}.log`
-
----
-
-### Step 4: MCTS 预处理
-
-从训练集中识别**稀疏实体**（出现频率低于阈值的实体），并提取每个稀疏实体参与的（位置, 关系）对，为 MCTS 搜索做准备。
-
-**运行命令**：
-
-```bash
-bash scripts/preprocess_mcts.sh
-```
-
-**脚本配置**（`scripts/preprocess_mcts.sh`）：
-
-| 参数 | 值 | 说明 |
-|------|----|------|
-| `--data_folder` | `data/CoDEx-S` | 数据集路径 |
-| `--output_path` | `MCTS/output/codex-s` | 输出路径 |
-| `--threshold` | `5e-4` | 稀疏实体的频率阈值 |
-
-> **阈值说明**：
-> - **FB15k-237N** 使用 `9e-5`
-> - **CoDEx-S** 使用 `5e-4`
->
-> 阈值越低，筛选出的稀疏实体越少（只保留出现频率极低的实体）。
-
-**产出**：
-
-```
-MCTS/output/{DATASET}/processed_data.pth
-```
-
-这是一个 Python 字典文件，格式为：
-
-```python
-{
-    entity_id_1: [(position_1, relation_1), (position_2, relation_2), ...],
-    entity_id_2: [(position_1, relation_1), ...],
-    ...
-}
-```
-
-其中 `position` 为 `'head'` 或 `'tail'`，表示该稀疏实体在三元组中的位置。
-
-**示例**：
-- 若训练集中存在三元组 `(sparse_ent_A, relation_X, entity_B)`，则 `entity_id_A` 对应列表中有 `('head', 'relation_X')`
-- 若训练集中存在三元组 `(entity_C, relation_Y, sparse_ent_A)`，则 `entity_id_A` 对应列表中有 `('tail', 'relation_Y')`
-
----
-
-### Step 5: 运行 MCTS 搜索
-
-对每个稀疏实体的每个（位置, 关系）组合，执行蒙特卡洛树搜索，发现新的辅助三元组。
-
-**运行命令**：
-
-```bash
-bash scripts/run_mcts.sh
-```
-
-**脚本配置**（`scripts/run_mcts.sh`）：
-
-| 参数 | 值 | 说明 |
-|------|----|------|
-| `MODEL_PATH` | `wxjiao/alpaca-7b` | Alpaca-7B 模型路径 |
-| `DATA_PATH` | `data/CoDEx-S` | 数据集路径 |
-| `OUTPUT_DIR` | `MCTS/output/codex-s` | 输出路径 |
-| `LORA_PATH` | `LLM_Discriminator/output/alpaca7b_CoDeX-S` | LoRA 权重路径 |
-| `EMBEDDING_PATH` | `{LORA_PATH}/embeddings.pth` | KoPA 嵌入路径 |
-| `ENTITY2EMBEDDING_PATH` | `data/CoDEx-S/entity2embedding.pth` | SentenceTransformer 嵌入 |
-| `KGE_MODEL` | `LLM_Discriminator/data/CoDeX-S-rotate.pth` | RotatE 模型路径 |
-| `--exploration_weight` | 1.0 | UCT 探索权重 $c$ |
-| `--leaf_threshold` | 32 | 叶节点候选实体阈值 |
-| `--mcts_iterations` | 10 | 每个实体的 MCTS 迭代次数 |
-| `--budget_per_entity` | 200 | 每个实体的判别器调用预算 |
-| `--checkpoint_interval` | 1 | 每处理 N 个实体保存一次检查点 |
-| `--without_llm` | flag | 是否禁用 LLM 判别器（消融实验用） |
-
-**MCTS 搜索流程**：
-
-1. 对每个稀疏实体，将所有候选实体（除自身外）作为初始候选集
-2. 构建搜索树根节点，扩展出 3 种过滤策略子节点：
-   - **GraphNode**：基于图结构（Jaccard 相似度、关系热度）过滤，保留 Top 50%
-   - **KGENode**：基于 RotatE 模型评分过滤，保留 Top 30%
-   - **LLMNode**：基于 SentenceTransformer 语义嵌入相似度过滤，保留 Top 30%
-3. 使用 UCT 策略进行 Selection，Rollout 阶段使用 `MomentumRewardPolicy` 策略选择过滤路径
-4. 到达叶节点（候选数 ≤ `leaf_threshold`）后，使用微调后的 LLM 判别器逐个判断三元组正确性
-5. 收集所有被判别为正确的三元组
-
-**产出**：
-
-```
-MCTS/output/{DATASET}/
-├── discovered_triplets.txt      # 发现的辅助三元组（核心产出）
-└── checkpoints/
-    ├── checkpoint_rank_0.json   # 各进程的检查点
-    └── ...
-```
-
-`discovered_triplets.txt` 格式为每行一个三元组：
-
-```
-head_entity\trelation\tail_entity
-```
-
-**检查点机制**：MCTS 支持断点续跑。如果程序中断，重新运行相同的脚本即可从检查点恢复已处理的实体。检查点还保存了 Rollout 策略的状态。
-
-**日志**：`MCTS/logs/codex_{TIMESTAMP}.log` 或 `MCTS/logs/fb15k_{TIMESTAMP}.log`
-
-> **运行时间**：此步骤非常耗时（可能需要数小时至数天，取决于稀疏实体数量和预算设置）。
-
----
-
-### Step 6: 准备辅助三元组
-
-MCTS 搜索完成后，需要将产出的辅助三元组移动到数据集目录中：
-
-```bash
-# 以 FB15k-237N 为例
-cp MCTS/output/fb15k-237n/discovered_triplets.txt data/FB15k-237N/auxiliary_triples.txt
-
-# 以 CoDEx-S 为例
-cp MCTS/output/codex-s/discovered_triplets.txt data/CoDEx-S/auxiliary_triples.txt
-```
-
-**产出**：
-
-```
-data/{DATASET}/auxiliary_triples.txt
-```
-
-该文件格式与 `train.txt` 相同（`head\trelation\tail`），在 Step 7 中会被自动加载并与原始训练集合并。
-
----
-
-### Step 7: 训练最终 KGE 模型 (CompGCN + ConvE)
-
-使用 CompGCN（Composition-based Graph Convolutional Network）结合 ConvE 打分函数，在增强后的知识图谱上训练最终的 KGE 模型。模型具有两个关键特性：
-
-1. **自适应消息聚合**：通过注意力机制为原始边和辅助边分配不同权重
-2. **动态损失约束**：随着训练进行，逐步丢弃高损失的辅助三元组（减少噪声影响）
-
-**运行命令**：
-
-```bash
-bash scripts/train_loss_restrain_kge.sh
-```
-
-**脚本配置**（`scripts/train_loss_restrain_kge.sh`）：
-
-| 参数 | 值 | 说明 |
-|------|----|------|
-| `DATA_SET` | `CoDEx-S` | 数据集名称 |
-| `NAME` | `codex_train` | 实验名称 |
-| `--mode` | `train` | 运行模式 |
-| `--score_func` | `conve` | 打分函数（ConvE） |
-| `--opn` | `corr` | CompGCN 组合操作（Corr - 相关性） |
-| `--adapt_aggr` | `1` | 启用自适应消息聚合 |
-| `--loss_delta` | `0.002` | 损失约束增长速率 $\eta$ |
-| `--keep_aux` | `True` | 保留辅助三元组 |
-| `--batch` | `256` | 批大小 |
-| `--lr` | `5e-4` | 学习率 |
-| `--epoch` | `500` | 最大训练轮数 |
-| `--gpu` | `1` | GPU 编号 |
-
-**关键参数说明**：
-
-- **`loss_delta`**：控制辅助三元组丢弃速率。每 30 个 epoch，`clean_rate` 会减少 `loss_delta`。当某条辅助三元组的损失排名超过 `clean_rate` 比例时，该三元组会被丢弃。
-  - `0.002`：正常训练速度
-  - `-1`：禁用辅助三元组（不加载 `auxiliary_triples.txt`，等同于基线）
-- **`adapt_aggr`**：
-  - `1`：启用自适应消息聚合
-  - `-1`：禁用（标准 CompGCN）
-- **`keep_aux`**：
-  - `True`：保留辅助三元组
-  - `False`：用于消融实验（不增强知识图谱）
-
-**产出**：
-
-```
-loss_restraint_KGE_model/output/{DATASET}/
-├── {NAME}_{TIMESTAMP}.pth       # 模型检查点（含模型权重、优化器状态、最佳验证结果）
-├── entity2id.txt                # 实体→ID 映射
-└── relation2id.txt              # 关系→ID 映射
-```
-
-**训练日志**（在控制台和日志文件中）会输出：
-- 每 100 步的训练损失和最佳验证 MRR
-- 每 30 个 epoch 的测试集评估结果：MRR、MR、Hits@1/3/10
-- 最终测试集结果
-
-**日志**：`loss_restraint_KGE_model/logs/codex_{TIMESTAMP}.log`
-
-**训练策略**：
-- 每 30 个 epoch 更新 `clean_rate = clean_rate - loss_delta`，加速噪声辅助三元组的淘汰
-- 验证集 MRR 连续 25 个 epoch 未提升时触发 Early Stopping
-- 验证集 MRR 连续 10 个 epoch 未提升时，衰减 gamma（Margin）
-
----
-
-## 测试与评估
-
-训练完成后，可以使用以下脚本进行多种评估：
-
-### 整体测试
-
-使用已保存的最佳模型在测试集上进行评估：
-
-```bash
-# 修改 scripts/train_loss_restrain_kge.sh 中的参数：
-# --mode overall
-# --restore
-# --name {训练时的实验名称}
-```
-
-### 按关系类型评估
-
-评估模型在不同关系映射类型（1-1、1-n、n-1、n-n）上的表现：
-
-```bash
-bash scripts/test_relation_type.sh
-```
-
-需要修改脚本中的 `--name` 为训练时的实验名称。
-
-### 按实体度数评估
-
-评估模型在不同度数区间实体上的表现（分析对稀疏实体的改善效果）：
-
-```bash
-bash scripts/test_entity_degree.sh
-```
-
-实体按训练集度数分为 8 个区间：`[0,10), [10,15), [15,20), [20,50), [50,100), [100,200), [200,350), >=350`。
-
-### 案例分析
-
-对具体三元组进行预测，展示模型的推理能力：
-
-```bash
-bash scripts/test_case_study.sh
-```
-
-输出每个案例的 Raw Rank、Filtered Rank 和 Top-5 预测结果。
-
-### 测试微调后 LLM
-
-评估微调后 LLM 判别器在测试数据上的准确率：
-
-```bash
-bash scripts/test_finetuned_llm.sh
+# 3. （可选）CoDEx-S 7B 判别器底模（Alpaca-7B）
+# uvx hf download wxjiao/alpaca-7b --revision refs/pr/1 --exclude "*.bin" --local-dir models/alpaca-7b
 ```
 
 ---
 
-## 辅助工具
+## 基准数据集
 
-### 数据预览与分析（`data/data_preview.py`）
+三个公开基准的划分文件均已内置在 `data/` 下（所有划分均严格保持原始基准不变）：
 
-提供多种数据分析和可视化工具：
+| 数据集 | 领域 | 实体数 | 关系数 | 训练集 | 验证集 | 测试集 | 稀疏度数阈值 ($P_{80}$) |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **CoDEx-S** | 通用百科 | 2,034 | 42 | 32,888 | 1,827 | 1,828 | $\le 30$ |
+| **FB15k-237N** | 通用百科 | 14,541 | 237 | 87,282 | 7,041 | 8,226 | $\le 15$ |
+| **PrimeKG** | 生物医学 | 10,344 | 11 | 100,000 | 3,000 | 3,000 | $\le 22$ |
 
-```python
-from data.data_preview import *
+---
 
-# 检查 entity2embedding.pth 文件
-check_enity2embedding("data/FB15k-237N/entity2embedding.pth")
+## 端到端运行流程
 
-# 计算两个 KG 文件的 Jaccard 相似度
-kg_similarity("data/FB15k-237N/test.txt", "data/FB15k-237N/auxiliary_triples.txt")
+以 `PrimeKG` 为例（将首参替换为 `CoDEx-S` 或 `FB15k-237N` 即可切换数据集）：
 
-# 查看实体度数
-get_degree("data/FB15k-237N/train.txt", "/m/0m0bj", "data/FB15k-237N/auxiliary_triples.txt")
+```bash
+# 阶段 1a：离线编码 BGE 实体语义向量 + 训练 OpenKE RotatE (d=256)
+GPU=0 bash scripts/01_prepare_stage1.sh PrimeKG models/bge-large-en-v1.5
 
-# 检查辅助三元组在测试集中的命中情况
-check_in_test(load_data("auxiliary_triples.txt"), load_data("test.txt"))
+# 阶段 1b：构造训练集零泄露 KoPA 数据 + DDP LoRA 微调 + 评测判别器
+GPUS=0,1 bash scripts/02_finetune_discriminator.sh PrimeKG models/qwen2.5-1.5b-instruct
 
-# 统计实体度数分布
-get_entity_degree_distribution('data/FB15k-237N')
+# 阶段 2：稀疏实体预处理 + 多卡关系基数门控 MCTS + 置信度后筛选
+GPUS=0,1,2 bash scripts/03_run_mcts_and_filter.sh PrimeKG models/qwen2.5-1.5b-instruct
+
+# 阶段 3：训练门控残差 CompGCN-ComplEx 并在测试集评测（Filtered Ranking）
+GPU=0 SEED=41504 bash scripts/04_train_eval_stage3.sh \
+  PrimeKG \
+  MCTS/output/primekg/mcts_qwen15b_gated/filtered_c80_k5.txt \
+  MCTS/output/primekg/mcts_qwen15b_gated/filtered_c80_k5_conf.json \
+  loss_restraint_KGE_model/output/primekg/synkgr \
+  synkgr
+```
+
+### 各数据集论文核心超参数参考
+
+- **阶段二后筛选**：
+  - `CoDEx-S`：`--min_conf 0.50 --max_per_sr 10`（7,010 条辅助边）
+  - `FB15k-237N`：`--min_conf 0.98 --max_per_sr 3`（7,531 条辅助边）
+  - `PrimeKG`：`--min_conf 0.95 --max_per_sr 2`（4,346 条辅助边）
+- **阶段三 `loss_restraint_KGE_model/run.py`**：
+  - `CoDEx-S`：`--embed_dim 400 --batch_size 256 --lr 7e-4 --n3_reg 0.02 --aux_loss_weight 0.25 --adaptive_sigma 1.0 --max_epochs 300`
+  - `FB15k-237N`：`--embed_dim 600 --batch_size 1024 --lr 8e-4 --n3_reg 0.025 --aux_loss_weight 0.125 --adaptive_sigma 1.0 --max_epochs 150`
+  - `PrimeKG`：`--embed_dim 600 --batch_size 1024 --lr 8e-4 --n3_reg 0.01 --aux_loss_weight 0.125 --adaptive_sigma 1.0 --max_epochs 150`
+
+### 仅加载已训练检查点进行评估
+
+```bash
+MODE=test GPU=0 bash scripts/04_train_eval_stage3.sh \
+  PrimeKG "" "" \
+  loss_restraint_KGE_model/output/primekg/synkgr \
+  synkgr
 ```
 
 ---
 
-## 消融实验
+## 主要实验结果（3 随机种子均值 ± 标准差）
 
-通过修改脚本参数可以进行以下消融实验：
-
-### 1. 禁用 LLM 判别器
-
-在 `scripts/run_mcts.sh` 中保留 `--without_llm` 参数。此时 MCTS 叶节点评估将使用随机判断（50% 概率标记为正确），替代 LLM 判别器。
-
-### 2. 禁用辅助三元组
-
-在 `scripts/train_loss_restrain_kge.sh` 中设置 `--loss_delta -1`。此时训练不会加载 `auxiliary_triples.txt`。
-
-### 3. 禁用自适应消息聚合
-
-在 `scripts/train_loss_restrain_kge.sh` 中设置 `--adapt_aggr -1`。
-
-### 4. 丢弃辅助三元组但保留损失约束
-
-设置 `--keep_aux False` 来测试不增强知识图谱的效果。
+| 数据集 | 离线语义骨干（3 种子） | **SynKGR（3 种子）** | Hits@1 | Hits@10 | 在线单查询延迟（RTX 4090） |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **CoDEx-S** (Alpaca-7B / Qwen2.5-1.5B) | `0.4719 ± 0.0008` | **`0.4862 ± 0.0044`** (`0.4818`) | `0.388` | `0.677` | `0.0040 ms` |
+| **FB15k-237N** (Qwen2.5-1.5B) | `0.3934 ± 0.0023` | **`0.3950 ± 0.0007`** | `0.305` | `0.573` | `0.0012 ms` |
+| **PrimeKG** (Qwen2.5-1.5B) | `0.6970 ± 0.0055` | **`0.7005 ± 0.0013`** | `0.619` | `0.847` | `0.0015 ms` |

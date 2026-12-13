@@ -1,40 +1,25 @@
+"""Load pretrained OpenKE entity and relation embedding matrices onto CPU."""
+
 import torch
 
 
-def load_pretrain_kge(path):  # 获取kge模型训练后得到的 ent_embedding和 rel_enbemdding
-    if "complex" in path:
-        return load_complex_model(path)
-    kge_model = torch.load(path, map_location="cpu")
-    ent_embs = torch.tensor(kge_model["ent_embeddings.weight"]).cpu()  # ent_embs.shape=[14541, 1024]
-    rel_embs = torch.tensor(kge_model["rel_embeddings.weight"]).cpu()  # rel_embs.shape=[237, 512]
-    ent_embs.requires_grad = False
-    rel_embs.requires_grad = False
-    ent_dim = ent_embs.shape[1]
-    rel_dim = rel_embs.shape[1]
-    print(ent_dim, rel_dim)
-    if ent_dim != rel_dim:
-        rel_embs = torch.cat((rel_embs, rel_embs), dim=-1)  # 将rel_dim的维度调整为ent_dim的维度，变为一样的维度
-    # print(ent_embs.shape, rel_embs.shape)
-    # print(ent_embs.requires_grad, rel_embs.requires_grad)
+def load_pretrain_kge(path: str) -> tuple[torch.Tensor, torch.Tensor]:
+    state = torch.load(path, map_location="cpu", weights_only=False)
+    if "ent_re_embeddings.weight" in state:
+        ent_embs = torch.cat(
+            (state["ent_re_embeddings.weight"].detach().clone(), state["ent_im_embeddings.weight"].detach().clone()),
+            dim=-1,
+        )
+        rel_embs = torch.cat(
+            (state["rel_re_embeddings.weight"].detach().clone(), state["rel_im_embeddings.weight"].detach().clone()),
+            dim=-1,
+        )
+    else:
+        ent_embs = state["ent_embeddings.weight"].detach().clone()
+        rel_embs = state["rel_embeddings.weight"].detach().clone()
+        if ent_embs.shape[1] != rel_embs.shape[1]:
+            rel_embs = torch.cat((rel_embs, rel_embs), dim=-1)
+
+    ent_embs.requires_grad_(False)
+    rel_embs.requires_grad_(False)
     return ent_embs, rel_embs
-
-
-def load_complex_model(path):
-    kge_model = torch.load(path)
-    ent_embs1 = torch.tensor(kge_model["ent_re_embeddings.weight"]).cpu()
-    ent_embs2 = torch.tensor(kge_model["ent_im_embeddings.weight"]).cpu()
-    rel_embs1 = torch.tensor(kge_model["rel_re_embeddings.weight"]).cpu()
-    rel_embs2 = torch.tensor(kge_model["rel_im_embeddings.weight"]).cpu()
-    ent_embs = torch.cat((ent_embs1, ent_embs2), dim=-1)
-    rel_embs = torch.cat((rel_embs1, rel_embs2), dim=-1)
-    ent_embs.requires_grad = False
-    rel_embs.requires_grad = False
-    ent_dim = ent_embs.shape[1]
-    rel_dim = rel_embs.shape[1]
-    print(ent_dim, rel_dim)
-    return ent_embs, rel_embs
-
-
-if __name__ == "__main__":
-    # load_pretrain_kge("data/CoDeX-S-complex.pth")
-    load_pretrain_kge("data/FB15k-237N-rotate.pth")

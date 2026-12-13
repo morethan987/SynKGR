@@ -28,8 +28,8 @@ import datetime
 def parse_args():
     parser = argparse.ArgumentParser(description="KGE模型训练 (OpenKE)")
 
-    parser.add_argument("--model", type=str, default="RotatE",
-                        help="模型名称 (目前仅支持 RotatE)")
+    parser.add_argument("--model", type=str, default="RotatE", choices=["RotatE", "TransE", "ComplEx"],
+                        help="模型名称 (支持 RotatE / TransE / ComplEx)")
     parser.add_argument("--in_path", type=str, required=True,
                         help="OpenKE格式数据目录路径 (需以 / 结尾)")
     parser.add_argument("--out_path", type=str, required=True,
@@ -125,11 +125,12 @@ def main():
     config_path = os.path.join(args.out_path, f"config_{args.time_stamp}.json" if args.time_stamp else "config.json")
 
     print("\n[1/4] 初始化数据加载器...")
+    sampling_mode = "cross" if args.model.lower() == "rotate" else "normal"
     train_dataloader = TrainDataLoader(
         in_path=args.in_path,
         batch_size=args.batch_size,
         threads=args.threads,
-        sampling_mode="cross",
+        sampling_mode=sampling_mode,
         bern_flag=False,
         filter_flag=True,
         neg_ent=args.neg_ent,
@@ -143,34 +144,56 @@ def main():
     print(f"  关系总数: {rel_tot}")
     print(f"  训练三元组数: {tri_tot}")
 
-    print("\n[2/4] 构建 RotatE 模型...")
-    rotate = RotatE(
-        ent_tot=ent_tot,
-        rel_tot=rel_tot,
-        dim=args.dimension,
-        margin=args.margin,
-        epsilon=args.epsilon,
-    )
+    print(f"\n[2/4] 构建 {args.model} 模型...")
+    model_key = args.model.lower()
+    if model_key == "rotate":
+        kge_net = RotatE(
+            ent_tot=ent_tot,
+            rel_tot=rel_tot,
+            dim=args.dimension,
+            margin=args.margin,
+            epsilon=args.epsilon,
+        )
+        loss_fn = SigmoidLoss(adv_temperature=args.adv_temperature)
+        dim_e, dim_r = args.dimension * 2, args.dimension
+    elif model_key == "transe":
+        kge_net = TransE(
+            ent_tot=ent_tot,
+            rel_tot=rel_tot,
+            dim=args.dimension,
+            p_norm=1,
+            norm_flag=True,
+        )
+        loss_fn = MarginLoss(margin=args.margin)
+        dim_e, dim_r = args.dimension, args.dimension
+    elif model_key == "complex":
+        kge_net = ComplEx(
+            ent_tot=ent_tot,
+            rel_tot=rel_tot,
+            dim=args.dimension,
+        )
+        loss_fn = SoftplusLoss()
+        dim_e, dim_r = args.dimension * 2, args.dimension * 2
+    else:
+        raise ValueError(f"Unsupported model: {args.model}")
 
     model = NegativeSampling(
-        model=rotate,
-        loss=SigmoidLoss(adv_temperature=args.adv_temperature),
+        model=kge_net,
+        loss=loss_fn,
         batch_size=train_dataloader.get_batch_size(),
         regul_rate=args.regul_rate,
     )
 
-    print(f"  模型参数量: {sum(p.numel() for p in rotate.parameters()):,}")
-    print(f"  实体嵌入维度: {args.dimension * 2} (复数: {args.dimension} re + {args.dimension} im)")
-    print(f"  关系嵌入维度: {args.dimension}")
-
+    print(f"  模型参数量: {sum(p.numel() for p in kge_net.parameters()):,}")
+    print(f"  实体嵌入维度: {dim_e}, 关系嵌入维度: {dim_r}")
     config = {
         "model": args.model,
         "in_path": args.in_path,
         "out_path": args.out_path,
         "time_stamp": args.time_stamp,
         "dimension": args.dimension,
-        "dim_e": args.dimension * 2,
-        "dim_r": args.dimension,
+        "dim_e": dim_e,
+        "dim_r": dim_r,
         "batch_size": args.batch_size,
         "learning_rate": args.learning_rate,
         "margin": args.margin,
@@ -207,16 +230,16 @@ def main():
     print(f"\n训练完成! 耗时: {elapsed:.1f}s ({datetime.timedelta(seconds=int(elapsed))})")
 
     ckpt_path = os.path.join(checkpoint_dir, f"{args.model.lower()}.ckpt")
-    rotate.save_checkpoint(ckpt_path)
+    kge_net.save_checkpoint(ckpt_path)
     print(f"模型已保存: {ckpt_path}")
 
     if args.test_triple:
         print("\n[4/4] 运行 Link Prediction 测试...")
         test_dataloader = TestDataLoader(args.in_path, "link")
 
-        rotate.load_checkpoint(ckpt_path)
+        kge_net.load_checkpoint(ckpt_path)
         tester = Tester(
-            model=rotate,
+            model=kge_net,
             data_loader=test_dataloader,
             use_gpu=args.use_gpu,
         )
@@ -257,8 +280,8 @@ if __name__ == "__main__":
 
     import torch
     from openke.config import Trainer, Tester
-    from openke.module.model import RotatE
-    from openke.module.loss import SigmoidLoss
+    from openke.module.model import RotatE, TransE, ComplEx
+    from openke.module.loss import SigmoidLoss, MarginLoss, SoftplusLoss
     from openke.module.strategy import NegativeSampling
     from openke.data import TrainDataLoader, TestDataLoader
 

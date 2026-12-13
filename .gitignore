@@ -13,9 +13,18 @@ LLM_Discriminator/data/
 # data for kg-bert
 kg-bert/data/
 
+# virtual environment
+.venv/
+
+# archived / raw datasets
+data/PharmKG-Sparse/
+data/PrimeKG/raw/
+
 # data for openke
 openke/FB15k-237N/
 openke/CoDEx-S/
+openke/PrimeKG/
+openke/PharmKG-Sparse/
 
 # KGE training outputs
 openke/output/
@@ -31,3 +40,6 @@ MCTS/output
 
 # loss restraint KGE model outputs
 loss_restraint_KGE_model/output
+
+models
+jos_typst

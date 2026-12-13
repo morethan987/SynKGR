@@ -1,44 +1,88 @@
 import math
 import random
 from collections import defaultdict
-from typing import List, Tuple
+from typing import List, Tuple, Dict, Optional, Any
 
-from node import SearchNode, GraphNode, KGENode, LLMNode
+from filters import GraphNode, KGENode, LLMNode
+from node import SearchNode
 from setup_logger import setup_logger, rank_logger
+
+
+def _node_action_name(node_or_cls) -> Optional[str]:
+    cls = node_or_cls if isinstance(node_or_cls, type) else node_or_cls.__class__
+    name = cls.__name__
+    if name == "GraphNode":
+        return "Graph"
+    if name == "KGENode":
+        return "KGE"
+    if name == "LLMNode":
+        return "LLM"
+    return None
 
 
 class MCTS:
     """Monte Carlo Tree Search实现"""
 
-    def __init__(self, rank: int, exploration_weight: float = 1.0, rollout_policy=None):
+    def __init__(
+        self,
+        rank: int,
+        exploration_weight: float = 1.0,
+        rollout_policy=None,
+        adaptive_exploration: bool = False,
+    ):
         """
         初始化MCTS
 
         Args:
-            exploration_weight: UCT公式中的探索权重参数
+            exploration_weight: UCT公式中的探索权重基础参数 c_0
+            rollout_policy: Rollout在线学习策略
+            adaptive_exploration: 是否启用预算退火探索率 c_t = c_0 * sqrt(max(0.1, 1 - b_t / N_max))
         """
         self.exploration_weight = exploration_weight
         self.rollout_policy = rollout_policy
+        self.adaptive_exploration = adaptive_exploration
         self.logger = setup_logger(self.__class__.__name__)
-        self.reset()
         self.rank = rank
+        self.reset()
 
     def reset(self):
         """重置MCTS状态"""
         self.Q = defaultdict(float)  # 节点累计奖励
         self.N = defaultdict(int)    # 节点访问次数
         self.explored = set()        # 已探索节点集合
+        self.current_budget_used = 0
+        self.total_budget = 1
+        self.last_action_counts: Dict[str, int] = {"Graph": 0, "KGE": 0, "LLM": 0}
+        self._rollout_path_taken = None
 
-    def do_iteration(self, root_node: SearchNode) -> Tuple[List[Tuple[str, str, str]], int]:
+    def _get_effective_exploration_weight(self) -> float:
+        """计算当前探索权重（支持预算退火）"""
+        if not self.adaptive_exploration:
+            return self.exploration_weight
+        ratio = self.current_budget_used / max(1, self.total_budget)
+        return self.exploration_weight * math.sqrt(max(0.1, 1.0 - ratio))
+
+    def do_iteration(
+        self,
+        root_node: SearchNode,
+        budget_used: int = 0,
+        total_budget: Optional[int] = None,
+    ) -> Tuple[List[Tuple[str, str, str]], int]:
         """
         执行一次完整的MCTS迭代
 
         Args:
             root_node: 搜索根节点
+            budget_used: 当前已消耗预算（用于退火探索率）
+            total_budget: 当前搜索总预算（用于退火探索率）
 
         Returns:
             (发现的正确三元组列表, 使用的分类器调用次数)
         """
+        self.current_budget_used = budget_used
+        if total_budget is not None and total_budget > 0:
+            self.total_budget = total_budget
+
         rank_logger(self.logger, self.rank)("Starting MCTS iteration")
 
         # Step 1: Selection - 选择到叶子节点的路径
@@ -54,6 +98,19 @@ class MCTS:
         # Step 3: Rollout - 在叶子节点或新扩展的节点上进行评估
         rollout_results, total_budget_used = self._rollout(leaf)
 
+        # 统计本次迭代中树选择与 rollout 使用的过滤动作频次
+        action_counts = {"Graph": 0, "KGE": 0, "LLM": 0}
+        for node in path[1:]:
+            aname = _node_action_name(node)
+            if aname:
+                action_counts[aname] += 1
+        if self._rollout_path_taken:
+            for _, action_cls in self._rollout_path_taken:
+                aname = _node_action_name(action_cls)
+                if aname:
+                    action_counts[aname] += 1
+        self.last_action_counts = action_counts
+
         # Step 4: Backpropagation
         reward = self._calculate_reward(rollout_results, total_budget_used)
         self._backpropagate(path, reward)
@@ -63,7 +120,6 @@ class MCTS:
             self.rollout_policy.update(self._rollout_path_taken, reward)
 
         return rollout_results, total_budget_used
-
     def _select(self, node: SearchNode) -> List[SearchNode]:
         """
         Selection阶段：从根节点开始，使用UCT策略选择到叶子节点的路径
@@ -88,8 +144,7 @@ class MCTS:
             unexplored = children - self.explored
 
             if unexplored:
-                # 选择一个未探索的子节点
-                child = next(iter(unexplored))  # 取第一个未探索的子节点
+                child = min(unexplored, key=lambda c: type(c).__name__)
                 path.append(child)
                 return path
 
@@ -129,27 +184,18 @@ class MCTS:
             return float('inf')  # 未访问的节点具有最高优先级
 
         exploitation = self.Q[node] / self.N[node]  # 开发项
-        exploration = self.exploration_weight * math.sqrt(
-            math.log(self.N[node.parent]) / self.N[node]
+        parent_visits = max(1, self.N[node.parent]) if node.parent is not None else 1
+        eff_c = self._get_effective_exploration_weight()
+        exploration = eff_c * math.sqrt(
+            math.log(parent_visits) / self.N[node]
         )  # 探索项
 
         return exploitation + exploration
-
     def _expand(self, node: SearchNode):
-        """
-        Expansion阶段：扩展节点的子节点
-
-        Args:
-            node: 要扩展的节点
-
-        Returns:
-            新扩展的子节点列表
-        """
         if node in self.explored:
             return
-
-        # 扩展节点
-        node.expand()
+        if not node.is_terminal():
+            node.expand()
         self.explored.add(node)
 
     def _rollout(self, node: SearchNode) -> Tuple[List[Tuple[str, str, str]], int]:
@@ -221,52 +267,39 @@ class MCTS:
             self.N[node] += 1
             self.Q[node] += reward
 
-    def choose_best_child(self, node: SearchNode) -> SearchNode:
-        """
-        选择最佳子节点（基于平均奖励）
 
-        Args:
-            node: 父节点
+    def export_tree_trace(self, root_node: SearchNode, max_depth: int = 6) -> Dict[str, Any]:
+        """导出已探索的 MCTS 搜索树快照，用于可视化与过程分析"""
+        def _serialize(node: SearchNode, depth: int) -> Dict[str, Any]:
+            visits = int(self.N.get(node, 0))
+            total_q = float(self.Q.get(node, 0.0))
+            avg_q = (total_q / visits) if visits > 0 else 0.0
+            if node.parent is not None and visits > 0:
+                uct = self._get_uct_value(node)
+                uct_val = round(float(uct), 6) if math.isfinite(uct) else None
+            else:
+                uct_val = None
 
-        Returns:
-            最佳子节点
-        """
-        if node.is_terminal():
-            raise RuntimeError("choose_best_child called on terminal node")
+            entry: Dict[str, Any] = {
+                "node_type": node.__class__.__name__,
+                "action": _node_action_name(node) or "Root",
+                "depth": depth,
+                "num_candidates": len(node.candidate_entities),
+                "is_terminal": bool(node.is_terminal()),
+                "visits": visits,
+                "total_reward": round(total_q, 6),
+                "avg_reward": round(avg_q, 6),
+                "uct_value": uct_val,
+                "children": [],
+            }
+            if depth < max_depth and node.children:
+                ordered_children = sorted(
+                    node.children,
+                    key=lambda c: c.__class__.__name__,
+                )
+                for child in ordered_children:
+                    if child in self.explored or self.N.get(child, 0) > 0:
+                        entry["children"].append(_serialize(child, depth + 1))
+            return entry
 
-        if node not in self.explored:
-            return node.find_random_child()
-
-        children = node.find_children()
-
-        if not children:
-            return None
-
-        # 选择平均奖励最高的子节点
-        best_child = max(children, key=self._get_average_reward)
-
-        rank_logger(self.logger, self.rank)(
-            f"Chose best child with average reward: {self._get_average_reward(best_child)}")
-
-        return best_child
-
-    def _get_average_reward(self, node: SearchNode) -> float:
-        """
-        获取节点的平均奖励
-
-        Args:
-            node: 节点
-
-        Returns:
-            平均奖励值
-        """
-        return float('-inf') if self.N[node] == 0 else (self.Q[node] / self.N[node])
-
-    def get_statistics(self) -> dict:
-        """获取MCTS统计信息"""
-        return {
-            "total_nodes_explored": len(self.explored),
-            "total_visits": sum(self.N.values()),
-            "total_reward": sum(self.Q.values()),
-            "average_reward_per_visit": sum(self.Q.values()) / max(sum(self.N.values()), 1)
-        }
+        return _serialize(root_node, 0)

@@ -9,7 +9,6 @@ from kopa import KoPAWithAdapter
 from peft import (
     LoraConfig,
     get_peft_model,
-    get_peft_model_state_dict,
     set_peft_model_state_dict,
 )
 from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -17,7 +16,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 def train(
     # model/data params
     base_model: str = "",  # the only required argument
-    data_path: str = "YOUR LLM PATH",
+    data_path: str = "YOUR DATA PATH",
     output_dir: str = "./lora-alpaca",
     root_dir: str = "./",
     # training hyperparams
@@ -31,20 +30,19 @@ def train(
     lora_r: int = 16,
     lora_alpha: int = 16,
     lora_dropout: float = 0.05,
-    lora_target_modules: List[str] =[
-        "q_proj",
-        "v_proj",
-    ],
+    lora_target_modules: Optional[List[str]] = None,
     num_prefix: int = 1,
     # llm hyperparams
-    train_on_inputs: bool = True,  # if False, masks out inputs in loss
+    train_on_inputs: bool = False,  # if False, masks out inputs in loss
     add_eos_token: bool = False,
     train_sampling_strategy: str = "random",
-    llm_dim: int = 4096,
+    llm_dim: Optional[int] = None,
     resume_from_checkpoint: Optional[str] = None,
-    prompt_template_name: str = "alpaca",
-    kge_model: str = "data/CoDeX-S.pth"
+    kge_model: str = "data/CoDeX-S.pth",
+    gradient_checkpointing: bool = False,
 ):
+    if lora_target_modules is None:
+        lora_target_modules = ["q_proj", "v_proj"]
     if int(os.environ.get("LOCAL_RANK", 0)) == 0:
         print(
             f"Training Alpaca-LoRA model with params:\n"
@@ -66,29 +64,41 @@ def train(
             f"add_eos_token: {add_eos_token}\n"
             f"train_sampling_strategy: {train_sampling_strategy}\n"
             f"resume_from_checkpoint: {resume_from_checkpoint or False}\n"
-            f"prompt template: {prompt_template_name}\n"
+
             f"kge model: {kge_model}\n"
         )
     sys.path.append(root_dir)
     from MCTS.prompts import ALPACA_PROMPT
 
     assert (base_model), "Please specify a --base_model, e.g. --base_model='huggyllama/llama-7b'"
-    gradient_accumulation_steps = batch_size // micro_batch_size
-
     world_size = int(os.environ.get("WORLD_SIZE", 1))
     local_rank = int(os.environ.get("LOCAL_RANK", 0))
     ddp = world_size != 1
-
+    gradient_accumulation_steps = max(1, batch_size // (micro_batch_size * world_size))
     model = AutoModelForCausalLM.from_pretrained(
         base_model,
-        torch_dtype=torch.float16,
+        torch_dtype=torch.bfloat16,
         device_map={"": local_rank},
     )
-    print(f"Successfully load model on cuda:{local_rank}")
+    model_hidden_size = int(model.config.hidden_size)
+    if llm_dim is None or int(llm_dim) != model_hidden_size:
+        if local_rank == 0:
+            print(
+                f"[finetune] Using model.config.hidden_size={model_hidden_size} "
+                f"(overriding llm_dim={llm_dim})"
+            )
+        llm_dim = model_hidden_size
+    else:
+        llm_dim = int(llm_dim)
 
     tokenizer = AutoTokenizer.from_pretrained(base_model)
 
-    tokenizer.pad_token_id = 0  # unk. we want this to be different from the eos token
+    if tokenizer.pad_token_id is None:
+        tokenizer.pad_token_id = (
+            tokenizer.unk_token_id
+            if tokenizer.unk_token_id is not None
+            else tokenizer.eos_token_id
+        )
     tokenizer.padding_side = "left"  # Allow batched inference
 
     def tokenize(prompt, add_eos_token=True):
@@ -141,6 +151,9 @@ def train(
         task_type="CAUSAL_LM",
     )
     model = get_peft_model(model, config)
+    if gradient_checkpointing:
+        model.enable_input_require_grads()
+        model.gradient_checkpointing_enable()
     slama_model = KoPAWithAdapter(
         model=model,
         num_prefix=num_prefix,
@@ -166,15 +179,17 @@ def train(
 
     model.print_trainable_parameters()
 
+    map_workers = min(8, os.cpu_count() or 1)
     if val_set_size > 0:
         train_val = data["train"].train_test_split(
             test_size=val_set_size, shuffle=True, seed=42
         )
-        train_data = train_val["train"].shuffle().map(generate_and_tokenize_prompt)
-        val_data = train_val["test"].shuffle().map(generate_and_tokenize_prompt)
+        train_data = train_val["train"].shuffle(seed=42).map(generate_and_tokenize_prompt, num_proc=map_workers)
+        val_data = train_val["test"].shuffle(seed=42).map(generate_and_tokenize_prompt, num_proc=map_workers)
     else:
-        train_data = data["train"].shuffle().map(generate_and_tokenize_prompt)
+        train_data = data["train"].shuffle(seed=42).map(generate_and_tokenize_prompt, num_proc=map_workers)
         val_data = None
+
 
     trainer = transformers.Trainer(
         model=slama_model,
@@ -191,12 +206,11 @@ def train(
             logging_steps=10,
             optim="adamw_torch",
             eval_strategy="steps" if val_set_size > 0 else "no",
-            save_strategy="steps",
+            save_strategy="no",
             eval_steps=None,
-            save_steps=5000,
             output_dir=output_dir,
-            save_total_limit=2,
-            load_best_model_at_end=True if val_set_size > 0 else False,
+            load_best_model_at_end=False,
+            dataloader_num_workers=4,
             ddp_find_unused_parameters=False if ddp else None,
             train_sampling_strategy=train_sampling_strategy,
             report_to="none",
@@ -207,14 +221,12 @@ def train(
         ),
     )
     model.config.use_cache = False
-
-    if torch.__version__ >= "2" and sys.platform != "win32":
-        model = torch.compile(model)
-
     trainer.train(resume_from_checkpoint=resume_from_checkpoint)
 
-    model.save_pretrained(output_dir)
-    torch.save(slama_model.embeddings, os.path.join(output_dir, "embeddings.pth"))
+    if not ddp or local_rank == 0:
+        os.makedirs(output_dir, exist_ok=True)
+        slama_model.llama_model.save_pretrained(output_dir)
+        torch.save(slama_model.embeddings, os.path.join(output_dir, "embeddings.pth"))
 
     print("\n If there's a warning about missing keys above, please disregard :)")
 

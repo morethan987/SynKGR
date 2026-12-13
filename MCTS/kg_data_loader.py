@@ -1,245 +1,148 @@
-import torch
-import logging
-from typing import Dict, List, Set, Tuple
+"""Lean KGDataLoader with precomputed neighbor sets, relation counts, and single stacked embedding matrix."""
+
 from collections import defaultdict
+import os
+
+import numpy as np
+import torch
 
 from setup_logger import setup_logger
+from train_stats import compute_train_stats
+
+
+def _load_tsv_map(path: str, value_cast=str) -> dict:
+    out = {}
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if line:
+                k, v = line.split("\t", 1)
+                out[k] = value_cast(v)
+    return out
 
 
 class KGDataLoader:
-    """知识图谱数据加载器"""
+    """Loads train-only KG graph, entity metadata, and pre-indexed filter structures."""
 
-    def __init__(self,
-                 entity2name_path: str,
-                 entity2embedding_path: str,
-                 relation2id_path: str,
-                 entity2id_path: str,
-                 entity2description_path: str,
-                 kg_path: str):
-        """
-        初始化数据加载器
-
-        Args:
-            entity2name_path: 实体到名称映射文件
-            relation2id_path: 关系到ID映射文件
-            entity2description_path: 实体描述文件
-            kg_path: 训练知识图谱文件
-        """
+    def __init__(
+        self,
+        entity2name_path: str,
+        entity2embedding_path: str,
+        relation2id_path: str,
+        entity2id_path: str,
+        kg_path: str,
+        relation2name_path: str | None = None,
+    ):
         self.logger = setup_logger(self.__class__.__name__)
-
-        # 加载实体到名称映射
-        self.entity2name = self._load_entity2name(entity2name_path)
-        self.logger.debug(f"Loaded {len(self.entity2name)} entity names")
-
-        # 加载关系到ID映射
-        self.relation2id = self._load_relation2id(relation2id_path)
-        self.logger.debug(f"Loaded {len(self.relation2id)} relations")
-
-        # 加载实体到ID映射
-        self.entity2id = self._load_entity2id(entity2id_path)
-        self.logger.debug(f"Loaded {len(self.entity2id)} entity ids")
-
-        # 加载ID到实体映射
+        self.entity2name: dict[str, str] = _load_tsv_map(entity2name_path)
+        self.relation2id: dict[str, int] = _load_tsv_map(relation2id_path, int)
+        self.entity2id: dict[str, int] = _load_tsv_map(entity2id_path, int)
         self.id2entity = {v: k for k, v in self.entity2id.items()}
-
-        # 加载ID到关系映射
         self.id2relation = {v: k for k, v in self.relation2id.items()}
 
-        # 加载实体到嵌入映射
-        self.entity2embedding = torch.load(entity2embedding_path, map_location='cpu')
-        self.logger.debug(f"Loaded {len( self.entity2embedding.keys() )} entity embeddings")
+        if relation2name_path is None and kg_path:
+            cand = os.path.join(os.path.dirname(kg_path), "relation2name.txt")
+            if os.path.isfile(cand):
+                relation2name_path = cand
+        self.relation2name: dict[str, str] = _load_tsv_map(relation2name_path) if relation2name_path else {}
 
-        # 加载实体描述
-        self.entity2description = self._load_entity2description(
-            entity2description_path)
-        self.logger.debug(
-            f"Loaded {len(self.entity2description)} entity descriptions")
+        # Single stacked float32 matrix (no duplicate dict copy in RAM)
+        raw_embs = torch.load(entity2embedding_path, map_location="cpu", weights_only=False)
+        ent_keys = list(raw_embs.keys())
+        self.ent_to_emb_row: dict[str, int] = {e: i for i, e in enumerate(ent_keys)}
+        self.ent_emb_matrix: np.ndarray = (
+            np.stack(
+                [
+                    (raw_embs[e].detach().float().cpu().numpy() if torch.is_tensor(raw_embs[e]) else np.asarray(raw_embs[e], dtype=np.float32))
+                    for e in ent_keys
+                ],
+                axis=0,
+            ).astype(np.float32)
+            if ent_keys
+            else np.zeros((0, 1), dtype=np.float32)
+        )
+        del raw_embs
 
-        # 加载知识图谱三元组
-        self.kg_triplets = self._load_kg_triplets(kg_path)
-        self.logger.debug(f"Loaded {len(self.kg_triplets)} KG triplets")
+        stats = compute_train_stats(train_path=kg_path, cardinality_threshold=1.5)
+        self.kg_triplets = stats.triples
+        self.outgoing_rel_set = stats.outgoing_rels
+        self.incoming_rel_set = stats.incoming_rels
+        self.rel_domain = stats.rel_domain
+        self.rel_range = stats.rel_range
+        self.soft_rel_domain = stats.soft_rel_domain
+        self.soft_rel_range = stats.soft_rel_range
+        self.rel_avg_tails = stats.rel_avg_tails
+        self.rel_avg_heads = stats.rel_avg_heads
 
-        # 构建邻接关系索引
-        self._build_adjacency_index()
-        self.logger.debug("Built adjacency index")
+        self.outgoing_edges: dict[str, list[tuple[str, str]]] = defaultdict(list)
+        self.incoming_edges: dict[str, list[tuple[str, str]]] = defaultdict(list)
+        self.rel_head_deg: dict[tuple[str, str], int] = defaultdict(int)
+        self.rel_tail_deg: dict[tuple[str, str], int] = defaultdict(int)
+        one_hop: dict[str, set[str]] = defaultdict(set)
 
-    def _load_entity2name(self, file_path: str) -> Dict[str, str]:
-        """加载实体到名称映射"""
-        entity2name = {}
-        try:
-            with open(file_path, 'r', encoding='utf-8') as f:
-                for line in f:
-                    line = line.strip()
-                    if line:
-                        entity_id, name = line.split('\t', 1)
-                        entity2name[entity_id] = name
-        except Exception as e:
-            self.logger.error(
-                f"Error loading entity2name from {file_path}: {e}")
-            raise
-        return entity2name
+        for h, r, t in self.kg_triplets:
+            self.outgoing_edges[h].append((r, t))
+            self.incoming_edges[t].append((r, h))
+            self.rel_head_deg[(h, r)] += 1
+            self.rel_tail_deg[(t, r)] += 1
+            one_hop[h].add(t)
+            one_hop[t].add(h)
 
-    def _load_relation2id(self, file_path: str) -> Dict[str, int]:
-        """加载关系到ID映射"""
-        relation2id = {}
-        try:
-            with open(file_path, 'r', encoding='utf-8') as f:
-                for line in f:
-                    relation, rel_id = line.split('\t', 1)
-                    relation2id[relation] = int(rel_id)
-        except Exception as e:
-            self.logger.error(
-                f"Error loading relation2id from {file_path}: {e}")
-            raise
-        return relation2id
+        self.one_hop_neighbors: dict[str, frozenset[str]] = {e: frozenset(ns) for e, ns in one_hop.items()}
 
-    def _load_entity2id(self, file_path: str) -> Dict[str, str]:
-        """加载实体到ID映射"""
-        entity2id = {}
-        try:
-            with open(file_path, 'r', encoding='utf-8') as f:
-                for line in f:
-                    entity_id, ent_id = line.split('\t', 1)
-                    entity2id[entity_id] = int(ent_id)
-        except Exception as e:
-            self.logger.error(
-                f"Error loading entity2id from {file_path}: {e}")
-            raise
-        return entity2id
+    def has_relation_in_position(self, entity: str, relation: str, position: str) -> bool:
+        if position == "head":
+            return relation in self.outgoing_rel_set.get(entity, ())
+        if position == "tail":
+            return relation in self.incoming_rel_set.get(entity, ())
+        raise ValueError(f"Invalid position '{position}'")
 
-    def _load_entity2description(self, file_path: str) -> Dict[str, str]:
-        """加载实体描述"""
-        entity2description = {}
-        try:
-            with open(file_path, 'r', encoding='utf-8') as f:
-                for line in f:
-                    line = line.strip()
-                    if line:
-                        entity_id, description = line.split('\t', 1)
-                        entity2description[entity_id] = description
-        except Exception as e:
-            self.logger.error(
-                f"Error loading entity2description from {file_path}: {e}")
-            raise
-        return entity2description
+    def is_cardinality_gated(self, entity: str, relation: str, position: str, threshold: float = 1.5) -> bool:
+        if position == "head":
+            return self.rel_avg_tails.get(relation, float("inf")) < threshold and self.has_relation_in_position(
+                entity, relation, "head"
+            )
+        if position == "tail":
+            return self.rel_avg_heads.get(relation, float("inf")) < threshold and self.has_relation_in_position(
+                entity, relation, "tail"
+            )
+        return False
 
-    def _load_kg_triplets(self, file_path: str) -> Set[Tuple[str, str, str]]:
-        """加载知识图谱三元组"""
-        kg_triplets = set()
-        try:
-            with open(file_path, 'r', encoding='utf-8') as f:
-                for line in f:
-                    line = line.strip()
-                    if line:
-                        parts = line.split('\t')
-                        if len(parts) == 3:
-                            head, relation, tail = parts
-                            kg_triplets.add((head, relation, tail))
-        except Exception as e:
-            self.logger.error(
-                f"Error loading KG triplets from {file_path}: {e}")
-            raise
-        return kg_triplets
+    def get_type_constrained_candidates(
+        self,
+        entity: str,
+        relation: str,
+        position: str,
+        enable_cardinality_gating: bool = False,
+        cardinality_threshold: float = 1.5,
+    ) -> set[str]:
+        if position == "head":
+            is_inj_tail = self.rel_avg_heads.get(relation, float("inf")) < cardinality_threshold
+            if enable_cardinality_gating and is_inj_tail:
+                base = set(self.soft_rel_range.get(relation, ())) - set(self.rel_range.get(relation, ()))
+            else:
+                base = set(self.rel_range.get(relation, ()))
+        else:
+            is_func_head = self.rel_avg_tails.get(relation, float("inf")) < cardinality_threshold
+            if enable_cardinality_gating and is_func_head:
+                base = set(self.soft_rel_domain.get(relation, ())) - set(self.rel_domain.get(relation, ()))
+            else:
+                base = set(self.rel_domain.get(relation, ()))
+        base.discard(entity)
+        return base
 
-    def _build_adjacency_index(self):
-        """构建邻接关系索引，用于快速查找一跳、多跳邻居"""
-        # 出边索引: entity -> [(relation, target_entity), ...]
-        self.outgoing_edges = defaultdict(list)
+    def get_one_hop_neighbors(self, entity: str) -> frozenset[str]:
+        return self.one_hop_neighbors.get(entity, frozenset())
 
-        # 入边索引: entity -> [(relation, source_entity), ...]
-        self.incoming_edges = defaultdict(list)
-
-        # 关系索引: relation -> [(head, tail), ...]
-        self.relation_pairs = defaultdict(list)
-
-        for head, relation, tail in self.kg_triplets:
-            self.outgoing_edges[head].append((relation, tail))
-            self.incoming_edges[tail].append((relation, head))
-            self.relation_pairs[relation].append((head, tail))
-
-    def get_one_hop_neighbors(self, entity: str) -> Set[str]:
-        """获取实体的一跳邻居"""
-        neighbors = set()
-
-        # 出边邻居
-        for _, target in self.outgoing_edges[entity]:
-            neighbors.add(target)
-
-        # 入边邻居
-        for _, source in self.incoming_edges[entity]:
-            neighbors.add(source)
-
-        return neighbors
-
-    def get_neighbors_with_relation(self, entity: str, relation: str, position: str) -> Set[str]:
-        """
-        获取与指定关系相关的一跳邻居
-
-        Args:
-            entity: 实体ID
-            relation: 关系类型
-            position: 'head' 或 'tail'
-
-        Returns:
-            实体集合
-        """
-        neighbors = set()
-
-        if position == 'head':
-            for rel, target in self.outgoing_edges[entity]:
-                if rel == relation:
-                    neighbors.add(target)
-        elif position == 'tail':
-            for rel, source in self.incoming_edges[entity]:
-                if rel == relation:
-                    neighbors.add(source)
-
-        return neighbors
-
-    def get_two_hop_neighbors(self, entity: str) -> Set[str]:
-        """获取实体的二跳邻居"""
-        one_hop = self.get_one_hop_neighbors(entity)
-        two_hop = set()
-
-        for neighbor in one_hop:
-            two_hop.update(self.get_one_hop_neighbors(neighbor))
-
-        # 去除自身和一跳邻居
-        two_hop.discard(entity)
-        two_hop -= one_hop
-
-        return two_hop
-
-    def get_entities_with_relation(self, relation: str, position: str) -> Set[str]:
-        """
-        获取与指定关系相关的实体
-
-        Args:
-            relation: 关系类型
-            position: 'head' 或 'tail'
-
-        Returns:
-            实体集合
-        """
-        entities = set()
-
-        if relation in self.relation_pairs:
-            for head, tail in self.relation_pairs[relation]:
-                if position == 'head':
-                    entities.add(head)
-                elif position == 'tail':
-                    entities.add(tail)
-
-        return entities
+    def get_neighbors_with_relation(self, entity: str, relation: str, position: str) -> set[str]:
+        edges = self.outgoing_edges.get(entity, ()) if position == "head" else self.incoming_edges.get(entity, ())
+        return {nbr for r, nbr in edges if r == relation}
 
     def get_entity_name(self, entity_id: str) -> str:
-        """获取实体名称"""
         return self.entity2name.get(entity_id, entity_id)
 
-    def get_entity_description(self, entity_id: str) -> str:
-        """获取实体描述"""
-        return self.entity2description.get(entity_id, "")
+    def get_relation_name(self, rel_code: str) -> str:
+        return self.relation2name.get(rel_code, rel_code.replace("/", " ").strip())
 
     def triplet_exists(self, head: str, relation: str, tail: str) -> bool:
-        """检查三元组是否在原始KG中存在"""
         return (head, relation, tail) in self.kg_triplets

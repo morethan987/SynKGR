@@ -1,0 +1,11 @@
+disease_phenotype_positive	0
+drug_effect	1
+indication	2
+contraindication	3
+disease_disease	4
+disease_protein	5
+disease_phenotype_negative	6
+exposure_disease	7
+drug_protein	8
+off-label use	9
+drug_drug	10

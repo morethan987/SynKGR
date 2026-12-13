@@ -1,0 +1,11 @@
+disease_phenotype_positive	presents positive phenotype
+drug_effect	causes drug side effect
+indication	is indicated for
+contraindication	has contraindication with
+disease_disease	is related to disease
+disease_protein	is associated with protein
+disease_phenotype_negative	excludes negative phenotype
+exposure_disease	exposure linked to disease
+drug_protein	targets protein
+off-label use	has off-label use for
+drug_drug	has drug-drug interaction with

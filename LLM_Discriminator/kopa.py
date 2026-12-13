@@ -1,190 +1,110 @@
-import torch
-import torch.nn as nn
-from typing import Optional, List, Union, Tuple, Any
+"""KoPA structure-prefix adapter modules for multi-scale LLM triple discriminators."""
 
-from transformers import LlamaForCausalLM
+from typing import Any
+
+import torch
+from torch import nn
+
 from process_kge import load_pretrain_kge
 
 
-class KoPA(nn.Module):
+def _infer_llm_dim(model: Any, default: int = 4096) -> int:
+    config = getattr(model, "config", None)
+    if config is not None and getattr(config, "hidden_size", None) is not None:
+        return int(config.hidden_size)
+    return default
+
+
+class PretrainKGEmbedding(nn.Module):
+    """Projects frozen RotatE/KGE entity & relation embeddings into virtual LLM prefix tokens."""
+
     def __init__(
         self,
-        model: Any
-    ) -> None:
-        super(KoPA, self).__init__()
-        self.llama_model = model
-        # self.embeddings = nn.Embedding(100, 4096)
-        self.embeddings = PrefixKGEmbedding(
-            num_ent=2034,
-            num_rel=42,
-            dim_llm=4096,
-            num_prefix=1
-        )
-    
-    def forward(
-        self,
-        input_ids: Optional[torch.LongTensor] = None,
-        attention_mask: Optional[torch.Tensor] = None,
-        position_ids: Optional[torch.LongTensor] = None,
-        past_key_values: Optional[List[torch.FloatTensor]] = None,
-        inputs_embeds: Optional[torch.FloatTensor] = None,
-        labels: Optional[torch.LongTensor] = None,
-        use_cache: Optional[bool] = None,
-        output_attentions: Optional[bool] = None,
-        output_hidden_states: Optional[bool] = None,
-        return_dict: Optional[bool] = None,
-        embedding_ids: Optional[torch.LongTensor] = None
+        pretrain_ent_embs: torch.Tensor,
+        pretrain_rel_embs: torch.Tensor,
+        dim_llm: int,
+        num_prefix: int,
     ):
-        assert embedding_ids is not None, "embedding_ids is required"
-        assert input_ids is not None, "input_ids is required"
-        assert attention_mask is not None, "attention_mask is required"
-        assert labels is not None, "labels is required"
-        kg_embeds = self.embeddings(embedding_ids)
-        batch_size, seq_len, _ = kg_embeds.shape
-        token_embeds = self.llama_model.model.model.embed_tokens(input_ids)
-        input_embeds = torch.cat((kg_embeds, token_embeds), dim=1)
-        device = token_embeds.device
-        prefix_mask = torch.ones((batch_size, seq_len), device=device)
-        prefix_labels = torch.full((batch_size, seq_len), fill_value=-100, dtype=torch.long, device=device)
-        new_attention_mask = torch.cat((prefix_mask, attention_mask), dim=-1)
-        new_labels = torch.cat((prefix_labels, labels), dim=-1)
-        return self.llama_model(
-            input_ids=None,
-            attention_mask=new_attention_mask,
-            position_ids=position_ids,
-            past_key_values=past_key_values,
-            inputs_embeds=input_embeds,
-            labels=new_labels,
-            use_cache=use_cache,
-            output_attentions=output_attentions,
-            output_hidden_states=output_hidden_states,
-            return_dict=return_dict,
-        )
+        super().__init__()
+        self.num_prefix = num_prefix
+        self.llm_dim = dim_llm
+        self.emb_dim = num_prefix * dim_llm
+        self.ent_embeddings = nn.Embedding.from_pretrained(pretrain_ent_embs, freeze=True)
+        self.rel_embeddings = nn.Embedding.from_pretrained(pretrain_rel_embs, freeze=True)
+        self.pretrain_dim = self.ent_embeddings.weight.shape[1]
+        self.adapter = nn.Linear(self.pretrain_dim, self.emb_dim)
+
+    def forward(self, triple_ids: torch.Tensor) -> torch.Tensor:
+        if triple_ids.shape[1] == 3:
+            h = self.ent_embeddings(triple_ids[:, 0])
+            r = self.rel_embeddings(triple_ids[:, 1])
+            t = self.ent_embeddings(triple_ids[:, 2])
+            stacked = torch.stack((h, r, t), dim=1)
+            return self.adapter(stacked).reshape(-1, 3 * self.num_prefix, self.llm_dim)
+        emb = self.ent_embeddings(triple_ids.reshape(-1))
+        return self.adapter(emb).reshape(-1, self.num_prefix, self.llm_dim)
 
 
 class KoPAWithAdapter(nn.Module):
+    """Wraps a LoRA-adapted causal LLM with trainable KGE structure-prefix tokens."""
+
     def __init__(
         self,
         model: Any,
         num_prefix: int,
-        kge_model: str = "data/UMLS-rotate.pth",
-        pretrain_emb_path = None,
-        llm_dim: int = 4096
+        kge_model: str,
+        pretrain_emb_path: str | None = None,
+        llm_dim: int | None = None,
     ) -> None:
-        super(KoPAWithAdapter, self).__init__()
+        super().__init__()
         self.llama_model = model
+        resolved_dim = _infer_llm_dim(model) if llm_dim is None else int(llm_dim)
         ent_embs, rel_embs = load_pretrain_kge(kge_model)
         if pretrain_emb_path is None:
-            print("Adapter Trained From Scratch".format(pretrain_emb_path))
             self.embeddings = PretrainKGEmbedding(
                 pretrain_ent_embs=ent_embs,
                 pretrain_rel_embs=rel_embs,
-                dim_llm=llm_dim,
-                num_prefix=num_prefix
+                dim_llm=resolved_dim,
+                num_prefix=num_prefix,
             )
         else:
-            print("Adapter Load From {}".format(pretrain_emb_path))
-            self.embeddings = torch.load(pretrain_emb_path)
-    
+            self.embeddings = torch.load(pretrain_emb_path, map_location="cpu", weights_only=False)
+
     def forward(
         self,
-        input_ids: Optional[torch.LongTensor] = None,
-        attention_mask: Optional[torch.Tensor] = None,
-        position_ids: Optional[torch.LongTensor] = None,
-        past_key_values: Optional[List[torch.FloatTensor]] = None,
-        inputs_embeds: Optional[torch.FloatTensor] = None,
-        labels: Optional[torch.LongTensor] = None,
-        use_cache: Optional[bool] = None,
-        output_attentions: Optional[bool] = None,
-        output_hidden_states: Optional[bool] = None,
-        return_dict: Optional[bool] = None,
-        embedding_ids: Optional[torch.LongTensor] = None
+        input_ids: torch.LongTensor | None = None,
+        attention_mask: torch.Tensor | None = None,
+        position_ids: torch.LongTensor | None = None,
+        past_key_values: list[torch.FloatTensor] | None = None,
+        inputs_embeds: torch.FloatTensor | None = None,
+        labels: torch.LongTensor | None = None,
+        use_cache: bool | None = None,
+        output_attentions: bool | None = None,
+        output_hidden_states: bool | None = None,
+        return_dict: bool | None = None,
+        embedding_ids: torch.LongTensor | None = None,
     ):
-        assert embedding_ids is not None, "embedding_ids is required"
-        assert input_ids is not None, "input_ids is required"
-        assert attention_mask is not None, "attention_mask is required"
-        assert labels is not None, "labels is required"
+        del inputs_embeds
+        assert embedding_ids is not None and input_ids is not None
+        assert attention_mask is not None and labels is not None
+
         kg_embeds = self.embeddings(embedding_ids)
         batch_size, seq_len, _ = kg_embeds.shape
-        token_embeds = self.llama_model.model.model.embed_tokens(input_ids)
-        input_embeds = torch.cat((kg_embeds, token_embeds), dim=1)
+        token_embeds = self.llama_model.get_input_embeddings()(input_ids)
+        input_embeds = torch.cat((kg_embeds.to(dtype=token_embeds.dtype), token_embeds), dim=1)
+
         device = token_embeds.device
-        prefix_mask = torch.ones((batch_size, seq_len), device=device)
+        prefix_mask = torch.ones((batch_size, seq_len), dtype=attention_mask.dtype, device=device)
         prefix_labels = torch.full((batch_size, seq_len), fill_value=-100, dtype=torch.long, device=device)
-        new_attention_mask = torch.cat((prefix_mask, attention_mask), dim=-1)
-        new_labels = torch.cat((prefix_labels, labels), dim=-1)
         return self.llama_model(
             input_ids=None,
-            attention_mask=new_attention_mask,
+            attention_mask=torch.cat((prefix_mask, attention_mask), dim=-1),
             position_ids=position_ids,
             past_key_values=past_key_values,
             inputs_embeds=input_embeds,
-            labels=new_labels,
+            labels=torch.cat((prefix_labels, labels), dim=-1),
             use_cache=use_cache,
             output_attentions=output_attentions,
             output_hidden_states=output_hidden_states,
             return_dict=return_dict,
         )
-
-
-
-class PrefixKGEmbedding(nn.Module):
-    def __init__(
-        self,
-        num_ent,
-        num_rel,
-        dim_llm,
-        num_prefix
-    ):
-        super(PrefixKGEmbedding, self).__init__()
-        self.emb_dim = num_prefix * dim_llm
-        self.ent_embeddings = nn.Embedding(num_ent, self.emb_dim)
-        self.rel_embeddings = nn.Embedding(num_rel, self.emb_dim)
-    
-
-    def forward(self, triple_ids):
-        head, relation, tail = triple_ids[:, 0], triple_ids[:, 1], triple_ids[:, 2]
-        h = self.ent_embeddings(head)
-        r = self.rel_embeddings(relation)
-        t = self.ent_embeddings(tail)
-        prefix = torch.stack((h, r, t), dim=1)
-        return prefix
-
-class PretrainKGEmbedding(nn.Module):
-    def __init__(
-        self,
-        pretrain_ent_embs,
-        pretrain_rel_embs,
-        dim_llm,
-        num_prefix
-    ):
-        super(PretrainKGEmbedding, self).__init__()
-        self.num_prefix = num_prefix
-        self.llm_dim = dim_llm
-        self.emb_dim = num_prefix * dim_llm
-        self.ent_embeddings = nn.Embedding.from_pretrained(pretrain_ent_embs)
-        self.rel_embeddings = nn.Embedding.from_pretrained(pretrain_rel_embs)
-        self.pretrain_dim = self.ent_embeddings.weight.shape[1]
-        # Froze the pretrain embeddings
-        self.ent_embeddings.requires_grad_(False)
-        self.rel_embeddings.requires_grad_(False)
-        self.adapter = nn.Linear(self.pretrain_dim, self.emb_dim)
-    
-
-    def forward(self, triple_ids):
-        # main training stage
-        if triple_ids.shape[1] == 3:
-            head, relation, tail = triple_ids[:, 0], triple_ids[:, 1], triple_ids[:, 2]
-            h = self.ent_embeddings(head)
-            r = self.rel_embeddings(relation)
-            t = self.ent_embeddings(tail)
-            pretrain_embs = torch.stack((h, r, t), dim=1)
-            prefix = self.adapter(pretrain_embs).reshape(-1, 3*self.num_prefix, self.llm_dim)
-            return prefix
-        # entity-aware pre-funing
-        else:
-            ent = triple_ids.reshape(-1,)
-            emb = self.ent_embeddings(ent)
-            prefix = self.adapter(emb).reshape(-1, self.num_prefix, self.llm_dim)
-            # print(prefix.shape)
-            return prefix
