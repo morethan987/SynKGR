@@ -23,6 +23,8 @@ class CompGCNComplEx(nn.Module):
         num_rel: int,
         params,
         sem_emb: torch.Tensor | None = None,
+        num_gt_edges: int = -1,
+        edge_conf: torch.Tensor | None = None,
     ):
         super().__init__()
         self.p = params
@@ -32,6 +34,21 @@ class CompGCNComplEx(nn.Module):
         self.act = _resolve_activation(params.gcn_act)
         self.register_buffer("edge_index", edge_index)
         self.register_buffer("edge_type", edge_type)
+
+        total_half = edge_index.size(1) // 2
+        self.num_gt_edges = total_half if num_gt_edges < 0 else int(num_gt_edges)
+        self.num_aux_edges = max(0, total_half - self.num_gt_edges)
+        self.dual_truncation = bool(getattr(params, "dual_truncation", False)) and getattr(params, "loss_restraint_mode", "adaptive") == "adaptive"
+        if edge_conf is None:
+            edge_conf = torch.ones(edge_index.size(1), dtype=torch.float32, device=edge_index.device)
+        self.register_buffer("edge_conf", edge_conf)
+        # Directed active mask over all edges (clean GT always True; aux gated by adaptive truncation)
+        init_mask = torch.ones(edge_index.size(1), dtype=torch.bool, device=edge_index.device)
+        if self.dual_truncation and self.num_aux_edges > 0:
+            init_mask[self.num_gt_edges : total_half] = False
+            init_mask[total_half + self.num_gt_edges :] = False
+        self.register_buffer("edge_active_mask", init_mask)
+        self._active_cache: tuple[torch.Tensor, torch.Tensor, torch.Tensor, int] | None = None
 
         self.init_embed = get_param((params.num_ent, dim))
         self.init_rel = get_param((num_rel * 2, dim))
@@ -77,6 +94,30 @@ class CompGCNComplEx(nn.Module):
             ]
         )
 
+    def set_aux_edge_mask(self, fwd_mask: torch.Tensor, rev_mask: torch.Tensor) -> None:
+        """Update active auxiliary edges in both forward and reverse directions and invalidate cache."""
+        total_half = self.edge_index.size(1) // 2
+        self.edge_active_mask.fill_(True)
+        if self.num_aux_edges > 0:
+            self.edge_active_mask[self.num_gt_edges : total_half] = fwd_mask.to(self.edge_active_mask.device, dtype=torch.bool)
+            self.edge_active_mask[total_half + self.num_gt_edges :] = rev_mask.to(self.edge_active_mask.device, dtype=torch.bool)
+        self._active_cache = None
+
+    def _get_active_graph(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, int | None]:
+        if not self.dual_truncation or self.num_aux_edges == 0:
+            return self.edge_index, self.edge_type, None, None
+        if self._active_cache is None:
+            total_half = self.edge_index.size(1) // 2
+            mask = self.edge_active_mask
+            num_fwd = int(mask[:total_half].sum().item())
+            self._active_cache = (
+                self.edge_index[:, mask],
+                self.edge_type[mask],
+                self.edge_conf[mask],
+                num_fwd,
+            )
+        return self._active_cache
+
     def encode_graph(self, apply_drop: bool = True) -> tuple[torch.Tensor, torch.Tensor]:
         x_in = self.init_embed
         r_in = self.init_rel
@@ -86,9 +127,10 @@ class CompGCNComplEx(nn.Module):
         if not self.convs:
             return x_in, r_in
 
+        ei, et, ec, num_fwd = self._get_active_graph()
         x_conv, r_conv = x_in, r_in
         for conv in self.convs:
-            x_conv, r_conv = conv(x_conv, self.edge_index, self.edge_type, r_conv)
+            x_conv, r_conv = conv(x_conv, ei, et, r_conv, edge_conf=ec, num_fwd=num_fwd)
             if apply_drop:
                 x_conv = self.drop(x_conv)
 

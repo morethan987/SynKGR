@@ -1,7 +1,9 @@
 """Unified distributed MCTS runner for sparse KG auxiliary triple discovery."""
 
 import argparse
+from collections import defaultdict
 import json
+import math
 import os
 import sys
 import time
@@ -233,18 +235,41 @@ class MCTSRunner:
             all_stats = [local_stats]
             all_traces = self.sample_traces[:5]
 
+        # Cardinality-matched output capacity directly from train-only (avg_tails, avg_heads):
+        # K(r, head) = min(K_max, max(1, floor(avg_t_r))), K(r, tail) = min(K_max, max(1, floor(avg_h_r))).
+        # Eliminates separate post-filtering and per-dataset tau_min; Stage-3 dual truncation handles noise.
+        k_cap = int(getattr(self.args, "max_cardinality_cap", 0))
+        if k_cap > 0:
+            ordered = sorted(all_tri, key=lambda tri: all_conf.get(f"{tri[0]}\t{tri[1]}\t{tri[2]}", 0.0), reverse=True)
+            hr_cnt: dict[tuple[str, str], int] = defaultdict(int)
+            tr_cnt: dict[tuple[str, str], int] = defaultdict(int)
+            bounded: list[tuple[str, str, str]] = []
+            for h, r, t in ordered:
+                kh = min(k_cap, max(1, int(math.floor(self.data_loader.rel_avg_tails.get(r, 1.0)))))
+                kt = min(k_cap, max(1, int(math.floor(self.data_loader.rel_avg_heads.get(r, 1.0)))))
+                if hr_cnt[(h, r)] >= kh or tr_cnt[(t, r)] >= kt:
+                    continue
+                hr_cnt[(h, r)] += 1
+                tr_cnt[(t, r)] += 1
+                bounded.append((h, r, t))
+            selected_tri = sorted(bounded)
+        else:
+            selected_tri = sorted(all_tri)
+
         os.makedirs(self.args.output_folder, exist_ok=True)
         with open(os.path.join(self.args.output_folder, "discovered_triplets.txt"), "w", encoding="utf-8") as f:
-            f.writelines(f"{h}\t{r}\t{t}\n" for h, r, t in sorted(all_tri))
-        final_conf = {f"{h}\t{r}\t{t}": round(float(all_conf.get(f"{h}\t{r}\t{t}", 1.0)), 6) for h, r, t in sorted(all_tri)}
+            f.writelines(f"{h}\t{r}\t{t}\n" for h, r, t in selected_tri)
+        final_conf = {f"{h}\t{r}\t{t}": round(float(all_conf.get(f"{h}\t{r}\t{t}", 1.0)), 6) for h, r, t in selected_tri}
         with open(os.path.join(self.args.output_folder, "auxiliary_triples_confidence.json"), "w", encoding="utf-8") as f:
             json.dump(final_conf, f, ensure_ascii=False)
-        summary = SearchStatsTracker.merge_raw_states(all_stats, total_unique_discovered=len(all_tri))
+        summary = SearchStatsTracker.merge_raw_states(all_stats, total_unique_discovered=len(selected_tri))
         with open(os.path.join(self.args.output_folder, "search_stats.json"), "w", encoding="utf-8") as f:
             json.dump(summary, f, ensure_ascii=False, indent=2)
         with open(os.path.join(self.args.output_folder, "sample_traces.json"), "w", encoding="utf-8") as f:
             json.dump(all_traces, f, ensure_ascii=False, indent=2)
-        rank_logger(self.logger, self.rank)(f"Finished MCTS: {len(all_tri)} unique triples")
+        rank_logger(self.logger, self.rank)(
+            f"Finished MCTS: {len(selected_tri)}/{len(all_tri)} cardinality-bounded unique triples (K_max={k_cap})"
+        )
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -272,6 +297,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--enable_cardinality_gating", action="store_true")
     p.add_argument("--cardinality_threshold", type=float, default=1.5)
     p.add_argument("--max_aux_per_pair", type=int, default=0)
+    p.add_argument("--max_cardinality_cap", type=int, default=5, help="Global cardinality capacity cap K_max (0 disables)")
     p.add_argument("--adaptive_exploration", action="store_true")
     return p
 

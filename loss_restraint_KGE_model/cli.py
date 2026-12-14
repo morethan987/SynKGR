@@ -52,6 +52,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--loss_restraint_mode", default="adaptive", choices=["adaptive", "none"])
     p.add_argument("--adaptive_warmup_epochs", type=int, default=4)
     p.add_argument("--adaptive_sigma", type=float, default=1.0)
+    p.add_argument("--dual_truncation", action="store_true", help="Unify adaptive truncation across both GNN message passing and loss supervision")
+    p.add_argument("--graph_gate_mode", default="directed", choices=["directed", "both", "mean"], help="Auxiliary edge gating criterion for --dual_truncation")
 
     # Optimization & diagnostics
     p.add_argument("--batch_size", type=int, default=256)

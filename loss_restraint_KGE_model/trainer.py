@@ -33,6 +33,7 @@ def save_checkpoint(
 def load_checkpoint(path: str, model: CompGCNComplEx, device: torch.device, optimizer=None, scheduler=None) -> dict:
     ckpt = torch.load(path, map_location=device, weights_only=False)
     model.load_state_dict(ckpt["state_dict"], strict=False)
+    model._active_cache = None
     if optimizer is not None and "optimizer" in ckpt:
         optimizer.load_state_dict(ckpt["optimizer"])
     if scheduler is not None and ckpt.get("scheduler") is not None:
@@ -108,7 +109,7 @@ class Trainer:
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
                 logits, sub_emb, rel_emb, all_ent = self.model.score_logits(sub, rel)
                 loss = self.criterion(
-                    logits, obs_row, obs_col, row_obs_cnt, aux_row, aux_col, aux_conf, sub_emb, rel_emb, all_ent, epoch=epoch
+                    logits, obs_row, obs_col, row_obs_cnt, aux_row, aux_col, aux_conf, sub_emb, rel_emb, all_ent, epoch=epoch, rel=rel
                 )
 
             loss.backward()
@@ -143,6 +144,11 @@ class Trainer:
         patience = int(self.p.patience)
 
         for epoch in range(start_epoch, self.p.max_epochs):
+            if self.model.dual_truncation and self.model.num_aux_edges > 0:
+                if epoch == self.p.adaptive_warmup_epochs or (
+                    epoch > self.p.adaptive_warmup_epochs and epoch % eval_every == 0
+                ):
+                    self._refresh_aux_edge_mask(epoch)
             t0 = time.perf_counter()
             train_loss = self._run_epoch(epoch)
             dt = time.perf_counter() - t0
@@ -183,6 +189,87 @@ class Trainer:
         test_res = self.evaluator.evaluate("test")
         self.evaluator.log_results("Final Test", test_res)
         return test_res
+
+    @torch.no_grad()
+    def _refresh_aux_edge_mask(self, epoch: int) -> None:
+        """Compute clean-positive NLL threshold T_e = mu_pos + sigma * s_pos and gate auxiliary GNN edges."""
+        aux_tris = self.bundle.aux_fwd_triples
+        if not aux_tris:
+            return
+        self.model.eval()
+        all_ent, all_rel = self.model.encode_graph(apply_drop=False)
+        num_rel = self.p.num_rel
+        n_aux = len(aux_tris)
+
+        # 1. Direction-aware clean training positive NLL statistics (forward r < |R| vs reverse r >= |R|)
+        fwd_obs_parts, rev_obs_parts = [], []
+        for is_fwd, out_parts in ((True, fwd_obs_parts), (False, rev_obs_parts)):
+            items = [
+                it for it in self.bundle.triples["train"]
+                if it["label"] and ((it["triple"][1] < num_rel) == is_fwd)
+            ]
+            for start in range(0, len(items), 512):
+                chunk = items[start : start + 512]
+                subs = torch.tensor([it["triple"][0] for it in chunk], device=self.device)
+                rels = torch.tensor([it["triple"][1] for it in chunk], device=self.device)
+                nll_mat = -torch.log_softmax(self.model.decode(subs, rels, all_ent, all_rel).float(), dim=1)
+                obs_r, obs_c = [], []
+                for row_i, it in enumerate(chunk):
+                    for o in it["label"]:
+                        obs_r.append(row_i)
+                        obs_c.append(o)
+                if obs_r:
+                    out_parts.append(nll_mat[torch.tensor(obs_r, device=self.device), torch.tensor(obs_c, device=self.device)])
+        fwd_obs = torch.cat(fwd_obs_parts)
+        rev_obs = torch.cat(rev_obs_parts)
+        sig = float(self.p.adaptive_sigma)
+        t_fwd = float(fwd_obs.mean().item()) + sig * float(fwd_obs.std().item())
+        t_rev = float(rev_obs.mean().item()) + sig * float(rev_obs.std().item())
+
+        # 2. Score each auxiliary triple in forward (h, r) -> t and reverse (t, r_inv) -> h
+        fwd_map: dict[tuple[int, int], list[tuple[int, int]]] = {}
+        rev_map: dict[tuple[int, int], list[tuple[int, int]]] = {}
+        for idx, (h, r, t) in enumerate(aux_tris):
+            fwd_map.setdefault((h, r), []).append((idx, t))
+            rev_map.setdefault((t, r + num_rel), []).append((idx, h))
+
+        fwd_nll = torch.full((n_aux,), float("inf"), device=self.device)
+        rev_nll = torch.full((n_aux,), float("inf"), device=self.device)
+        for qmap, out_buf in ((fwd_map, fwd_nll), (rev_map, rev_nll)):
+            qkeys = list(qmap.keys())
+            for start in range(0, len(qkeys), 512):
+                ckeys = qkeys[start : start + 512]
+                subs = torch.tensor([k[0] for k in ckeys], device=self.device)
+                rels = torch.tensor([k[1] for k in ckeys], device=self.device)
+                nll_mat = -torch.log_softmax(self.model.decode(subs, rels, all_ent, all_rel).float(), dim=1)
+                rows, cols, idxs = [], [], []
+                for row_i, k in enumerate(ckeys):
+                    for idx, tgt in qmap[k]:
+                        rows.append(row_i)
+                        cols.append(tgt)
+                        idxs.append(idx)
+                out_buf[torch.tensor(idxs, device=self.device)] = nll_mat[
+                    torch.tensor(rows, device=self.device), torch.tensor(cols, device=self.device)
+                ]
+
+        mode = getattr(self.p, "graph_gate_mode", "directed")
+        if mode == "both":
+            m = (fwd_nll <= t_fwd) & (rev_nll <= t_rev)
+            fwd_mask = rev_mask = m
+        elif mode == "mean":
+            m = (fwd_nll + rev_nll) <= (t_fwd + t_rev)
+            fwd_mask = rev_mask = m
+        else:
+            fwd_mask = fwd_nll <= t_fwd
+            rev_mask = rev_nll <= t_rev
+
+        self.model.set_aux_edge_mask(fwd_mask, rev_mask)
+        if epoch == self.p.adaptive_warmup_epochs or epoch % (self.p.eval_every * 10) == 0:
+            self.logger.info(
+                f"[DualTrunc Ep {epoch:3d}] T_fwd={t_fwd:.2f}, T_rev={t_rev:.2f} | "
+                f"Active aux fwd={int(fwd_mask.sum())}/{n_aux} ({100.0*float(fwd_mask.float().mean()):.1f}%), "
+                f"rev={int(rev_mask.sum())}/{n_aux} ({100.0*float(rev_mask.float().mean()):.1f}%)"
+            )
 
     @torch.no_grad()
     def _record_epoch_dynamics(self, epoch: int) -> None:

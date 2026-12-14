@@ -23,6 +23,9 @@ class KGDataBundle:
     sem_emb: torch.Tensor | None
     aux_conf_map: dict[tuple[int, int, int], float]
     aux_triple_set: set[tuple[int, int, int]]
+    num_gt_edges: int = 0
+    edge_conf: torch.Tensor | None = None
+    aux_fwd_triples: list[tuple[int, int, int]] | None = None
 
 
 class TrainDataset(Dataset):
@@ -265,6 +268,7 @@ def load_kg_data(params, device: torch.device, logger) -> KGDataBundle:
                     sr2o_aux[(ti, ri + params.num_rel)].add(hi)
         logger.info(f"Loaded {len(aux_graph_edges)} aux triples from {params.aux_triples} (mode={params.aux_mode})")
 
+    n_gt = len(data["train_gt"])
     fwd_edges = list(data["train_gt"]) + aux_graph_edges
     src_f = [h for h, _, _ in fwd_edges]
     dst_f = [t for _, _, t in fwd_edges]
@@ -272,6 +276,8 @@ def load_kg_data(params, device: torch.device, logger) -> KGDataBundle:
     rel_b = [r + params.num_rel for _, r, _ in fwd_edges]
     edge_index = torch.tensor([src_f + dst_f, dst_f + src_f], dtype=torch.long, device=device)
     edge_type = torch.tensor(rel_f + rel_b, dtype=torch.long, device=device)
+    aux_c = [float(aux_conf_map.get(tri, 1.0)) for tri in aux_graph_edges]
+    edge_conf = torch.tensor([1.0] * n_gt + aux_c + [1.0] * n_gt + aux_c, dtype=torch.float32, device=device)
 
     sr2o_gt = {k: sorted(v) for k, v in sr2o_gt_sets.items()}
     triples: dict[str, list[dict]] = ddict(list)
@@ -306,4 +312,7 @@ def load_kg_data(params, device: torch.device, logger) -> KGDataBundle:
         sem_emb=sem_emb,
         aux_conf_map=aux_conf_map,
         aux_triple_set=aux_triple_set,
+        num_gt_edges=n_gt,
+        edge_conf=edge_conf,
+        aux_fwd_triples=aux_graph_edges,
     )

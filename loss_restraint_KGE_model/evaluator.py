@@ -47,7 +47,7 @@ class Evaluator:
     ) -> tuple[dict[str, float], dict[int, float], dict[int, int]]:
         """Sparse-masked, sort-free O(B*N) exact ranking with single end-of-split sync."""
         loader = self._get_loader(split_key, triples)
-        acc = torch.zeros(5, device=self.device, dtype=torch.float64)  # mr, mrr, h1, h3, h10
+        acc = torch.zeros(6, device=self.device, dtype=torch.float64)  # mr, mrr, h1, h3, h5, h10
         count = 0
         ent_rr: dict[int, float] = ddict(float)
         ent_cnt: dict[int, int] = ddict(int)
@@ -78,7 +78,8 @@ class Evaluator:
             acc[1] += rr.sum()
             acc[2] += (ranks <= 1).sum()
             acc[3] += (ranks <= 3).sum()
-            acc[4] += (ranks <= 10).sum()
+            acc[4] += (ranks <= 5).sum()
+            acc[5] += (ranks <= 10).sum()
 
             if collect_entity_mrr:
                 for o_id, rr_val in zip(obj.cpu().tolist(), rr.cpu().tolist()):
@@ -92,7 +93,8 @@ class Evaluator:
             "mrr": vals[1],
             "hits@1": vals[2],
             "hits@3": vals[3],
-            "hits@10": vals[4],
+            "hits@5": vals[4],
+            "hits@10": vals[5],
         }
         return results, ent_rr, ent_cnt
 
@@ -123,7 +125,7 @@ class Evaluator:
     def log_results(self, tag: str, res: dict[str, float]) -> None:
         self.logger.info(
             f"{tag} | MRR: Tail={res['left_mrr']:.5f}, Head={res['right_mrr']:.5f}, Avg={res['mrr']:.5f} | "
-            f"MR: {res['mr']:.2f} | H@1={res['hits@1']:.5f}, H@3={res['hits@3']:.5f}, H@10={res['hits@10']:.5f}"
+            f"MR: {res['mr']:.2f} | H@1={res['hits@1']:.5f}, H@3={res['hits@3']:.5f}, H@5={res['hits@5']:.5f}, H@10={res['hits@10']:.5f}"
         )
 
     def _eval_subsets(self, prefix: str, subsets: dict[str, list[tuple[int, int, int]]]) -> dict[str, dict[str, float]]:

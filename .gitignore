@@ -5,6 +5,7 @@ TODO.md
 *.log
 release/
 *.otf
+*.ttf
 case_search/
 
 # data for LLM discriminator

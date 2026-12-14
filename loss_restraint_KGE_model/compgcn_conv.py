@@ -79,13 +79,15 @@ class CompGCNConv(nn.Module):
         deg_col_inv[torch.isinf(deg_col_inv)] = 0.0
         return deg_row_inv[row] * deg_col_inv[col]
 
-    def _prepare_graph_cache(self, edge_index: torch.Tensor, edge_type: torch.Tensor, num_ent: int) -> None:
+    def _prepare_graph_cache(
+        self, edge_index: torch.Tensor, edge_type: torch.Tensor, num_ent: int, num_fwd: Optional[int] = None
+    ) -> None:
         if self.adaptive:
             return
-        key = (edge_index.data_ptr(), num_ent)
+        half = num_fwd if num_fwd is not None else (edge_index.size(1) // 2)
+        key = (edge_index.data_ptr(), edge_index.size(1), half, num_ent)
         if self._cache_key == key:
             return
-        half = edge_index.size(1) // 2
         self._in_index, self._out_index = edge_index[:, :half], edge_index[:, half:]
         self._in_type, self._out_type = edge_type[:half], edge_type[half:]
         self._in_norm = self._compute_norm(self._in_index, num_ent)
@@ -117,9 +119,11 @@ class CompGCNConv(nn.Module):
         edge_index: torch.Tensor,
         edge_type: torch.Tensor,
         rel_embed: torch.Tensor,
+        edge_conf: Optional[torch.Tensor] = None,
+        num_fwd: Optional[int] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         num_ent = x.size(0)
-        self._prepare_graph_cache(edge_index, edge_type, num_ent)
+        self._prepare_graph_cache(edge_index, edge_type, num_ent, num_fwd=num_fwd)
         d = self.in_channels
 
         if self.adaptive:
@@ -128,7 +132,7 @@ class CompGCNConv(nn.Module):
             r_fft = torch.fft.rfft(rel_embed.float(), dim=-1) if self.opn == "corr" else None
 
             xj_rel = self._compose(x, rel_embed, src, edge_type, x_fft, r_fft)
-            half = xj_rel.size(0) // 2
+            half = num_fwd if num_fwd is not None else (xj_rel.size(0) // 2)
             msg = torch.cat((torch.mm(xj_rel[:half], self.w_in), torch.mm(xj_rel[half:], self.w_out)), dim=0)
 
             # Run hub-heavy index_select/index_add_ in fp32 (autocast off) to avoid bf16 atomicCAS spin-locks (~10-375x faster on hubs)
@@ -140,6 +144,8 @@ class CompGCNConv(nn.Module):
                     self.leaky_relu(hi.index_select(0, dst) + hr.index_select(0, edge_type) + hj.index_select(0, src)),
                     self.a.weight.float(),
                 )
+                if edge_conf is not None:
+                    scores = scores + torch.log(edge_conf.float().clamp(min=1e-6)).unsqueeze(1)
                 alpha = F.dropout(_segment_softmax(scores, dst, num_ent), p=self.drop.p, training=self.training)
                 aggr = torch.zeros((num_ent, self.out_channels), device=x.device, dtype=torch.float32)
                 aggr.index_add_(0, dst, msg.float() * alpha)

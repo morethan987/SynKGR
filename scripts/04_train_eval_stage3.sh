@@ -26,6 +26,6 @@ CUDA_VISIBLE_DEVICES="$GPU" uv run python loss_restraint_KGE_model/run.py \
   --semantic_init_path "data/${DATASET}/entity2embedding_bge.pth" \
   --semantic_gate_init 0.05 --semantic_drop 0.5 \
   --n3_reg 0.025 --lbl_smooth 0.1 --loss_restraint_mode adaptive \
-  --adaptive_warmup_epochs 4 --adaptive_sigma 1.0 \
+  --adaptive_warmup_epochs 20 --adaptive_sigma 1.0 --dual_truncation --graph_gate_mode both \
   --batch_size 1024 --max_epochs 150 --lr 8e-4 --lr_scheduler cosine --amp --eval_every 3 \
   "${AUX_ARGS[@]}"

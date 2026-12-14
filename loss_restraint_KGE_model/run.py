@@ -38,6 +38,7 @@ def main(argv=None) -> None:
         "dataset", "opn", "embed_dim", "gcn_layer", "adapt_aggr", "gcn_act", "gcn_residual",
         "bias", "dropout", "hid_drop", "semantic_init", "semantic_init_path",
         "semantic_gate_init", "semantic_drop", "aux_triples", "aux_confidence", "aux_mode",
+        "dual_truncation", "graph_gate_mode",
     }
     ckpt_path = os.path.join(params.save_dir, f"{params.name}.pth")
     ckpt_data = None
@@ -50,7 +51,15 @@ def main(argv=None) -> None:
                 setattr(params, key, ckpt_data["args"][key])
 
     bundle = load_kg_data(params, device, logger)
-    model = CompGCNComplEx(bundle.edge_index, bundle.edge_type, params.num_rel, params, sem_emb=bundle.sem_emb).to(device)
+    model = CompGCNComplEx(
+        bundle.edge_index,
+        bundle.edge_type,
+        params.num_rel,
+        params,
+        sem_emb=bundle.sem_emb,
+        num_gt_edges=bundle.num_gt_edges,
+        edge_conf=bundle.edge_conf,
+    ).to(device)
 
     if ckpt_data is not None:
         incomp = model.load_state_dict(ckpt_data["state_dict"], strict=False)

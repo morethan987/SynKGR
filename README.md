@@ -45,11 +45,13 @@ SynKGR/
 │   ├── losses.py                      # 解耦软置信交叉熵 + 自适应截断 + N3 正则
 │   ├── trainer.py / evaluator.py      # AMP 训练循环、动态日志与 Filtered Ranking 评测
 │   └── viz/                           # 截断动态可视化脚本
-├── scripts/                           # 四阶段一键复现脚本
+├── scripts/                           # 四阶段一键复现与论文插图脚本
 │   ├── 01_prepare_stage1.sh           # 实体文本编码 + Stage-1 RotatE 预训练
 │   ├── 02_finetune_discriminator.sh   # 构造微调集 + LoRA 微调 + 评测
-│   ├── 03_run_mcts_and_filter.sh      # 稀疏预处理 + 多卡 MCTS + 后筛选
-│   └── 04_train_eval_stage3.sh        # Stage-3 训练与测试评估
+│   ├── 03_run_mcts_and_filter.sh      # 稀疏预处理 + 多卡基数门控 MCTS（直接按基数容量导出）
+│   ├── 04_train_eval_stage3.sh        # Stage-3 双通道自适应截断训练与测试评估
+│   ├── eval_hake_degree_bins.py       # HAKE 强外部基线官方协议复现与度数分层评测
+│   └── plots/                         # 论文第 3 章 9 幅实验图可复现绘图脚本（generate_all.py + fig04..12）
 ├── pyproject.toml                     # Python 依赖定义（uv）
 └── uv.lock
 ```
@@ -115,28 +117,28 @@ GPU=0 bash scripts/01_prepare_stage1.sh PrimeKG models/bge-large-en-v1.5
 # 阶段 1b：构造训练集零泄露 KoPA 数据 + DDP LoRA 微调 + 评测判别器
 GPUS=0,1 bash scripts/02_finetune_discriminator.sh PrimeKG models/qwen2.5-1.5b-instruct
 
-# 阶段 2：稀疏实体预处理 + 多卡关系基数门控 MCTS + 置信度后筛选
+# 阶段 2：稀疏实体预处理 + 多卡关系基数门控 MCTS（直接按基数容量 K_max=5 导出，无独立后过滤）
 GPUS=0,1,2 bash scripts/03_run_mcts_and_filter.sh PrimeKG models/qwen2.5-1.5b-instruct
 
-# 阶段 3：训练门控残差 CompGCN-ComplEx 并在测试集评测（Filtered Ranking）
+# 阶段 3：双通道自适应截断 + 门控残差 CompGCN-ComplEx 训练与测试评测（Filtered Ranking）
 GPU=0 SEED=41504 bash scripts/04_train_eval_stage3.sh \
   PrimeKG \
-  MCTS/output/primekg/mcts_qwen15b_gated/filtered_c80_k5.txt \
-  MCTS/output/primekg/mcts_qwen15b_gated/filtered_c80_k5_conf.json \
+  MCTS/output/primekg/mcts_qwen15b_gated/aux_card_k5.txt \
+  MCTS/output/primekg/mcts_qwen15b_gated/aux_card_k5_conf.json \
   loss_restraint_KGE_model/output/primekg/synkgr \
   synkgr
 ```
 
 ### 各数据集论文核心超参数参考
 
-- **阶段二后筛选**：
-  - `CoDEx-S`：`--min_conf 0.50 --max_per_sr 10`（7,010 条辅助边）
-  - `FB15k-237N`：`--min_conf 0.98 --max_per_sr 3`（7,531 条辅助边）
-  - `PrimeKG`：`--min_conf 0.95 --max_per_sr 2`（4,346 条辅助边）
-- **阶段三 `loss_restraint_KGE_model/run.py`**：
-  - `CoDEx-S`：`--embed_dim 400 --batch_size 256 --lr 7e-4 --n3_reg 0.02 --aux_loss_weight 0.25 --adaptive_sigma 1.0 --max_epochs 300`
-  - `FB15k-237N`：`--embed_dim 600 --batch_size 1024 --lr 8e-4 --n3_reg 0.025 --aux_loss_weight 0.125 --adaptive_sigma 1.0 --max_epochs 150`
-  - `PrimeKG`：`--embed_dim 600 --batch_size 1024 --lr 8e-4 --n3_reg 0.01 --aux_loss_weight 0.125 --adaptive_sigma 1.0 --max_epochs 150`
+- **阶段二基数容量直接导出**（全数据集统一 `--cardinality_threshold 1.5 --max_cardinality_cap 5`，不设跨数据集人工置信度阈值）：
+  - `CoDEx-S`：`--budget_per_entity 200`
+  - `FB15k-237N`：`--budget_per_entity 64`
+  - `PrimeKG`：`--budget_per_entity 64`
+- **阶段三 `loss_restraint_KGE_model/run.py`**（全数据集统一 `--dual_truncation --graph_gate_mode both --adaptive_warmup_epochs 20 --adaptive_sigma 1.0`）：
+  - `CoDEx-S`：`--embed_dim 400 --batch_size 256 --lr 7e-4 --n3_reg 0.02 --aux_loss_weight 0.25 --max_epochs 300`
+  - `FB15k-237N`：`--embed_dim 600 --batch_size 1024 --lr 8e-4 --n3_reg 0.025 --aux_loss_weight 0.125 --max_epochs 180`
+  - `PrimeKG`：`--embed_dim 600 --batch_size 1024 --lr 8e-4 --n3_reg 0.01 --aux_loss_weight 0.125 --max_epochs 180`
 
 ### 仅加载已训练检查点进行评估
 
@@ -149,10 +151,10 @@ MODE=test GPU=0 bash scripts/04_train_eval_stage3.sh \
 
 ---
 
-## 主要实验结果（3 随机种子均值 ± 标准差）
+## 主要实验结果（统一 Qwen2.5-1.5B 判别器，3 随机种子均值）
 
-| 数据集 | 离线语义骨干（3 种子） | **SynKGR（3 种子）** | Hits@1 | Hits@10 | 在线单查询延迟（RTX 4090） |
+| 数据集 | 离线语义骨干（3 种子均值） | **SynKGR（3 种子均值）** | Hits@1 | Hits@10 | 在线单查询延迟（RTX 4090D） |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| **CoDEx-S** (Alpaca-7B / Qwen2.5-1.5B) | `0.4719 ± 0.0008` | **`0.4862 ± 0.0044`** (`0.4818`) | `0.388` | `0.677` | `0.0040 ms` |
-| **FB15k-237N** (Qwen2.5-1.5B) | `0.3934 ± 0.0023` | **`0.3950 ± 0.0007`** | `0.305` | `0.573` | `0.0012 ms` |
-| **PrimeKG** (Qwen2.5-1.5B) | `0.6970 ± 0.0055` | **`0.7005 ± 0.0013`** | `0.619` | `0.847` | `0.0015 ms` |
+| **CoDEx-S** | `0.472` | **`0.482`** | `0.385` | `0.669` | `0.0009 ms` |
+| **FB15k-237N** | `0.393` | **`0.394`** | `0.303` | `0.573` | `0.0010 ms` |
+| **PrimeKG** | `0.6970` | **`0.7005`** | `0.6227` | `0.8467` | `0.0009 ms` |

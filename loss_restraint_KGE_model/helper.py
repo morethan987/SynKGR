@@ -50,7 +50,7 @@ def get_combined_results(left: Dict[str, float], right: Dict[str, float]) -> Dic
     results["mr"] = round((results["left_mr"] + results["right_mr"]) / 2.0, 5)
     results["mrr"] = round((results["left_mrr"] + results["right_mrr"]) / 2.0, 5)
 
-    for k in (1, 3, 10):
+    for k in (1, 3, 5, 10):
         lk = round(left[f"hits@{k}"] / lc, 5)
         rk = round(right[f"hits@{k}"] / rc, 5)
         results[f"left_hits@{k}"] = lk

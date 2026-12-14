@@ -38,6 +38,8 @@ class DecoupledCELoss(nn.Module):
         self.warmup_epochs = int(params.adaptive_warmup_epochs)
         self.sigma = float(params.adaptive_sigma)
         self.aux_loss_weight = float(params.aux_loss_weight)
+        self.dual_truncation = bool(getattr(params, "dual_truncation", False))
+        self.num_rel = int(params.num_rel)
 
     def forward(
         self,
@@ -52,6 +54,7 @@ class DecoupledCELoss(nn.Module):
         rel_emb: torch.Tensor,
         all_ent: torch.Tensor,
         epoch: int = 0,
+        rel: torch.Tensor | None = None,
     ) -> torch.Tensor:
         nll = -F.log_softmax(logits.float(), dim=1)
         row_obs_f = row_obs_cnt.float()
@@ -63,11 +66,22 @@ class DecoupledCELoss(nn.Module):
         loss = gt_ce
 
         if self.aux_loss_weight > 0.0 and aux_row.numel() > 0:
-            aux_nll = nll[aux_row, aux_col]
-            weights = aux_conf.float().clamp(0.0, 1.0)
-            if self.restraint_mode == "adaptive" and epoch >= self.warmup_epochs and obs_nll.numel() > 1:
-                thresh = obs_nll.mean().detach() + self.sigma * obs_nll.std().detach()
-                weights = weights * (aux_nll <= thresh).float()
-            loss = loss + self.aux_loss_weight * ((aux_nll * weights).sum() / denom)
+            if not (self.dual_truncation and self.restraint_mode == "adaptive" and epoch < self.warmup_epochs):
+                aux_nll = nll[aux_row, aux_col]
+                weights = aux_conf.float().clamp(0.0, 1.0)
+                if self.restraint_mode == "adaptive" and epoch >= self.warmup_epochs and obs_nll.numel() > 1:
+                    if self.dual_truncation and rel is not None:
+                        obs_fwd_m = rel[obs_row] < self.num_rel
+                        aux_fwd_m = rel[aux_row] < self.num_rel
+                        obs_f = obs_nll[obs_fwd_m]
+                        obs_r = obs_nll[~obs_fwd_m]
+                        t_all = obs_nll.mean().detach() + self.sigma * obs_nll.std().detach()
+                        t_fwd = (obs_f.mean().detach() + self.sigma * obs_f.std().detach()) if obs_f.numel() > 1 else t_all
+                        t_rev = (obs_r.mean().detach() + self.sigma * obs_r.std().detach()) if obs_r.numel() > 1 else t_all
+                        thresh = torch.where(aux_fwd_m, t_fwd, t_rev)
+                    else:
+                        thresh = obs_nll.mean().detach() + self.sigma * obs_nll.std().detach()
+                    weights = weights * (aux_nll <= thresh).float()
+                loss = loss + self.aux_loss_weight * ((aux_nll * weights).sum() / denom)
 
         return loss + compute_complex_n3_penalty(sub_emb, rel_emb, all_ent, obs_row, obs_col, self.n3_reg)
